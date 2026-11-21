@@ -173,6 +173,14 @@ INICIAR.bat
 | **ENTER** | Confirm and execute the selected module |
 | **ESC** | Safely exit the application |
 
+### Diagnostics (`--doctor`)
+
+Read-only health check — it never starts, rotates, or deletes anything:
+```cmd
+python cli.py --doctor
+```
+It prints the config path, WARP status, your current IP, the OpenCode binary, the running PIDs, the latest session/model and whether `auth.json` exists.
+
 ---
 
 ## Repository Layout

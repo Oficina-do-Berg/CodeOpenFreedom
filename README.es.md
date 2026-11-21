@@ -173,6 +173,14 @@ INICIAR.bat
 | **ENTER** | Confirmar y ejecutar la opción seleccionada |
 | **ESC** | Salir de la aplicación de forma segura |
 
+### Diagnóstico (`--doctor`)
+
+Chequeo de salud de solo lectura: no inicia, no rota ni borra nada.
+```cmd
+python cli.py --doctor
+```
+Muestra la ruta de configuración, el estado de WARP, tu IP actual, el binario de OpenCode, los PIDs en ejecución, la última sesión/modelo y si existe `auth.json`.
+
 ---
 
 ## Estructura del Repositorio

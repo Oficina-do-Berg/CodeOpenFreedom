@@ -173,6 +173,14 @@ INICIAR.bat
 | **ENTER** | Confirma e executa o módulo selecionado |
 | **ESC** | Encerra a aplicação de forma segura |
 
+### Diagnóstico (`--doctor`)
+
+Verificação de saúde somente leitura: não inicia, não rotaciona e não apaga nada.
+```cmd
+python cli.py --doctor
+```
+Mostra o caminho da configuração, o status do WARP, o IP atual, o binário do OpenCode, os PIDs em execução, a última sessão/modelo e se o `auth.json` existe.
+
 ---
 
 ## Estrutura do Repositório
