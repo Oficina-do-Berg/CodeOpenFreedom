@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from core import Config, ConnectionManager, LogMonitor, OpenCodeManager, Orchestrator
+from core import ConnectionManager, LogMonitor, OpenCodeManager, Orchestrator
 
 
 class FakeConfig:

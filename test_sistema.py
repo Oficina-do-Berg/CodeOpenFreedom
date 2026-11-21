@@ -46,7 +46,7 @@ def test_all():
         
         # Status atual
         status = cm.get_status()
-        print(f"\n   📊 Status conexão:")
+        print("\n   📊 Status conexão:")
         print(f"      - Método: {status['method'] or 'Nenhum'}")
         print(f"      - IP: {status['ip'] or 'N/A'}")
         print(f"      - Conectado: {status['connected']}")

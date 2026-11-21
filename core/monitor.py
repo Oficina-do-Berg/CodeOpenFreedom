@@ -221,6 +221,10 @@ class LogMonitor:
         return 'ask'
 
     def _spawn(self, callback: Optional[Callable]) -> None:
+        # O callback já chega pronto: qualquer valor variável (índice de laço,
+        # caminho, etc.) deve ser ligado *antes* daqui — via functools.partial ou
+        # argumento padrão (`lambda i=i: ...`). Caso contrário a thread lê o valor
+        # final da variável, não o do momento em que foi criada.
         if callback:
             threading.Thread(target=callback, daemon=True).start()
 

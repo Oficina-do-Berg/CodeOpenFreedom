@@ -16,7 +16,6 @@ if sys.platform == 'win32':
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
 
 from core import OpenCodeManager, Config
-from pathlib import Path
 
 print("\n" + "="*70)
 print(" 🧪 TESTE DE VERIFICAÇÃO DO DEEP RESET (PADRÃO ORIGINAL)")
@@ -33,19 +32,19 @@ print(f"   Cache folder:   {om.get_cache_folder()} (Existe: {'✅' if om.get_cac
 
 # 2. Arquivos de autenticação
 auth_file = om.get_auth_file()
-print(f"\n🔑 Arquivo de Autenticação Ativo:")
+print("\n🔑 Arquivo de Autenticação Ativo:")
 print(f"   Caminho: {auth_file}")
 print(f"   Existe:  {'✅' if auth_file.exists() else '❌'}")
 
 # 3. Snapshot DPAPI (Token Guard do C++)
 snap_dir = om.get_token_snapshot_dir()
 snap_file = om.get_token_snapshot_file()
-print(f"\n🛡️ Token Guard (Snapshot DPAPI):")
+print("\n🛡️ Token Guard (Snapshot DPAPI):")
 print(f"   Snapshot Dir:  {snap_dir}")
 print(f"   auth.dpapi:    {'✅ Presente' if snap_file.exists() else '⚪ Não criado'}")
 
 # 4. Banco de dados e Chats
-print(f"\n📊 Arquivos de Chat:")
+print("\n📊 Arquivos de Chat:")
 for db_file in om.get_chat_files():
     size_str = f"({db_file.stat().st_size // (1024*1024)} MB)" if db_file.exists() else ""
     print(f"   {'✅' if db_file.exists() else '❌'} {db_file.name} {size_str}")
