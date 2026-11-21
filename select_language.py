@@ -4,9 +4,16 @@ Seleção de Idioma - CodeOpen
 """
 
 import os
+import subprocess
 import sys
 import msvcrt
 import time
+
+# O launcher pode ser aberto de qualquer pasta: tudo é resolvido a partir
+# deste arquivo, nunca do diretório atual.
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CLI_SCRIPT = os.path.join(BASE_DIR, 'cli.py')
+LANGUAGE_FILE = os.path.join(BASE_DIR, '.language')
 
 # Configurar UTF-8
 if sys.platform == 'win32':
@@ -73,13 +80,28 @@ def draw_menu(current, options):
     print(f"  {DIM_WHITE}Nota: O Cloudflare WARP deve estar ABERTO e LIGADO antes de iniciar.{RESET}")
 
 
+def saved_language(options):
+    """Índice do idioma salvo em .language (ou None se não houver)."""
+    try:
+        with open(LANGUAGE_FILE, 'r', encoding='utf-8') as f:
+            saved = f.read().strip()
+    except OSError:
+        return None
+
+    for i, (_, code) in enumerate(options):
+        if code == saved:
+            return i
+    return None
+
+
 def select_language():
     """Seletor de idioma"""
     options = [
         ("PORTUGUES", "pt"),
         ("ENGLISH", "en")
     ]
-    current = 0
+    saved = saved_language(options)
+    current = 0 if saved is None else saved
     last_current = -1
     
     while True:
@@ -122,9 +144,12 @@ def select_language():
                 
                 _, lang_code = options[current]
                 
-                # Salvar idioma
-                with open('.language', 'w') as f:
-                    f.write(lang_code)
+                # Salvar idioma ao lado do script (não no diretório atual)
+                try:
+                    with open(LANGUAGE_FILE, 'w', encoding='utf-8') as f:
+                        f.write(lang_code)
+                except OSError as e:
+                    print(f"  Aviso: não foi possível salvar o idioma ({e})")
                 
                 clear_screen()
                 print(f"{RED}{LOGO}{RESET}")
@@ -133,9 +158,10 @@ def select_language():
                 print()
                 time.sleep(0.5)
                 
-                # Iniciar CLI com o mesmo interpretador Python ativo
+                # Iniciar CLI com o mesmo interpretador Python ativo.
+                # Sem shell: o caminho e o código do idioma vão como argv.
                 clear_screen()
-                os.system(f'"{sys.executable}" cli.py {lang_code}')
+                subprocess.call([sys.executable, CLI_SCRIPT, lang_code])
                 break
             else:
                 # Limpar buffer para outras teclas

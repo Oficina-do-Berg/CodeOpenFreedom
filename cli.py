@@ -9,6 +9,10 @@ import sys
 import time
 import msvcrt
 import io
+from pathlib import Path
+
+# Permite rodar este arquivo de qualquer diretório de trabalho
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Configurar UTF-8 para Windows
 if sys.platform == 'win32':
@@ -99,7 +103,8 @@ class CodeOpenCLI:
             self.monitor, self.config
         )
         self.current_option = 0
-        self.lang = lang
+        # idioma desconhecido (ex.: .language editado à mão) cai no padrão
+        self.lang = lang if lang in TRANSLATIONS else 'pt'
         self.update_menu_options()
     
     def update_menu_options(self):
@@ -500,6 +505,63 @@ class CodeOpenCLI:
         msvcrt.getch()
         self.update_menu_options()
     
+    def print_doctor(self):
+        """Diagnóstico somente leitura: não inicia, rotaciona nem apaga nada."""
+        self.clear_screen()
+        print(f"{RED}{LOGO}{RESET}")
+        print(f"  {BOLD_RED}DIAGNOSTICO{RESET} {DIM_WHITE}(doctor - somente leitura){RESET}")
+        print(f"  {DIM_WHITE}{'─' * 62}{RESET}\n")
+
+        def mark(value):
+            return f"{GREEN}OK{RESET}" if value else f"{BOLD_RED}FALTA{RESET}"
+
+        config_file = self.config.config_file
+        print(f"  Python        : {sys.version.split()[0]}  ({sys.platform})")
+        print(f"  Diretorio     : {os.getcwd()}")
+        print(f"  Config        : {mark(config_file.exists())} {config_file}")
+        print(f"  Idioma        : {self.lang}")
+        print(
+            f"  Metodo        : {self.config.get('connection_method', 'WARP')}"
+            f"   auto_rotate={self.config.get('auto_rotate', True)}"
+            f"   hunt_max={self.config.get('hunt_max')}"
+        )
+
+        logs_dir = Path.home() / ".opencode-infinity-simple" / "logs"
+        logs = sorted(logs_dir.glob("*.log")) if logs_dir.exists() else []
+        print(f"  Logs          : {mark(logs_dir.exists())} {len(logs)} arquivo(s) em {logs_dir}")
+
+        warp_ok = self.connection.check_warp_installed()
+        print(f"  WARP          : {mark(warp_ok)} {self.connection.warp_cli}")
+        if warp_ok:
+            status = self.connection.warp_call(['status'], timeout=8)
+            text = (status.stdout or '') + (status.stderr or '')
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            print(f"  WARP status   : {lines[-1] if lines else 'sem resposta'}")
+            direct_ip = self.connection.get_current_ip(use_proxy=False)
+            print(f"  IP direto     : {direct_ip or 'indisponivel'}")
+
+        opencode_path = self.opencode.find_opencode()
+        print(f"  OpenCode      : {mark(opencode_path)} {opencode_path or 'nao encontrado'}")
+        if opencode_path:
+            tui = self.opencode.find_running_pid()
+            service = self.opencode.find_service_pid()
+            print(f"  TUI           : {f'rodando (PID {tui})' if tui else 'parado'}"
+                  f"   servico: {f'rodando (PID {service})' if service else 'parado'}")
+
+        session_id, model, folder = self.opencode.latest_session()
+        print(f"  Sessao recente: {session_id or 'nenhuma'}   modelo: {model or 'padrao'}")
+        if folder:
+            print(f"                  pasta: {folder}")
+
+        data = self.opencode.get_data_folder()
+        auth = self.opencode.get_auth_file()
+        print(f"  Dados         : {mark(data.exists())} {data}")
+        print(f"  auth.json     : {mark(auth.exists())} {auth}")
+
+        print()
+        print(f"  {DIM_WHITE}{'─' * 62}{RESET}")
+        print(f"  {DIM_WHITE}Nada foi iniciado ou alterado. Log detalhado em {logs_dir}{RESET}\n")
+
     def exit_app(self):
         self.clear_screen()
         print(f"\n\n  {BOLD_RED}CodeOpen{RESET}")
@@ -512,14 +574,40 @@ class CodeOpenCLI:
             self.opencode.stop()
 
 
+def parse_args(argv):
+    """`python cli.py [pt|en] [--doctor] [--help]`"""
+    lang = None
+    doctor = False
+    for arg in argv:
+        low = arg.lower()
+        if low in ('--doctor', '-d'):
+            doctor = True
+        elif low in ('--help', '-h'):
+            print("\n  CodeOpen CLI\n")
+            print("  uso: python cli.py [pt|en] [--doctor]\n")
+            print("    --doctor   diagnostico somente leitura (nao inicia nada)\n")
+            raise SystemExit(0)
+        elif low in TRANSLATIONS:
+            lang = low
+    return lang, doctor
+
+
 if __name__ == "__main__":
-    lang = 'pt'
-    if len(sys.argv) > 1:
-        lang = sys.argv[1]
-    
+    lang, doctor = parse_args(sys.argv[1:])
+
+    if not lang:
+        # lembra a última escolha do seletor de idioma (.language)
+        try:
+            lang = Path(__file__).with_name('.language').read_text(encoding='utf-8').strip()
+        except OSError:
+            lang = 'pt'
+
     cli = CodeOpenCLI(lang=lang)
-    
+
     try:
-        cli.main_menu()
+        if doctor:
+            cli.print_doctor()
+        else:
+            cli.main_menu()
     except KeyboardInterrupt:
         cli.exit_app()
