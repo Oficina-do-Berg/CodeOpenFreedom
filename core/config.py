@@ -2,6 +2,7 @@
 Gerenciamento de Configurações
 """
 
+import copy
 import json
 from pathlib import Path
 from typing import Any, Dict
@@ -89,9 +90,11 @@ class Config:
                     self.save()
             except Exception as e:
                 print(f"⚠️ Erro ao carregar config: {e}")
-                self.config = self.DEFAULT_CONFIG.copy()
+                # Regrava os padrões para o aviso não se repetir a cada abertura
+                self.config = copy.deepcopy(self.DEFAULT_CONFIG)
+                self.save()
         else:
-            self.config = self.DEFAULT_CONFIG.copy()
+            self.config = copy.deepcopy(self.DEFAULT_CONFIG)
             self.save()
 
     def save(self) -> None:
@@ -113,5 +116,7 @@ class Config:
 
     def reset(self) -> None:
         """Reseta configurações para padrão"""
-        self.config = self.DEFAULT_CONFIG.copy()
+        # deepcopy: listas/dicts padrão não podem ser compartilhados com a
+        # instância (DEFAULT_CONFIG é um atributo de classe)
+        self.config = copy.deepcopy(self.DEFAULT_CONFIG)
         self.save()
