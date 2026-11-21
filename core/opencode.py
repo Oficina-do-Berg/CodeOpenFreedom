@@ -1138,12 +1138,17 @@ class OpenCodeManager:
             return False
 
     def clear_tokens(self, reason: str) -> bool:
-        """Backup verificado e remoção do auth.json (padrão do main)."""
+        """Backup verificado e remoção do auth.json legado.
+
+        No v2 o auth.json normalmente não existe: as credenciais vivem no
+        opencode.db e somem quando o deep reset apaga o banco. Por isso a
+        ausência do arquivo é esperada e não vira aviso no log.
+        """
         auth_file = self.get_auth_file()
 
         if not auth_file.exists():
             self.drop_token_snapshot(reason)
-            logger.warning("⚠️ auth.json não encontrado; nada para limpar")
+            logger.debug("auth.json legado ausente; credenciais ficam no opencode.db")
             return False
 
         try:
@@ -1243,12 +1248,22 @@ class OpenCodeManager:
                     raise IOError("Falha de integridade ao copiar pasta storage/")
 
             logger.info(f"📦 Backup verificado com sucesso em: {target_dir}")
+
+            # lido antes da remoção: no v2 as credenciais estão dentro do banco
+            credentials = self.get_credential_count()
+
             for orig, _ in copied_files:
                 try:
                     orig.unlink()
                     logger.info(f"🗑️ Original removido: {orig.name}")
                 except Exception as del_err:
                     logger.warning(f"⚠️ Aviso ao remover {orig.name}: {del_err}")
+
+            if credentials:
+                logger.info(
+                    f"🔓 {credentials} credencial(is) removida(s) junto com o banco; "
+                    "o próximo login pede a conta de novo"
+                )
 
             if storage_exists:
                 try:
