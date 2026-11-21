@@ -179,7 +179,7 @@ Read-only health check — it never starts, rotates, or deletes anything:
 ```cmd
 python cli.py --doctor
 ```
-It prints the config path, WARP status, your current IP, the OpenCode binary, the running PIDs, the latest session/model and whether `auth.json` exists.
+It prints the config path, WARP status, your current IP, the OpenCode binary, the running PIDs, the latest session/model and how many credentials are stored in `opencode.db` (`auth.json` is legacy and usually absent in v2).
 
 ---
 

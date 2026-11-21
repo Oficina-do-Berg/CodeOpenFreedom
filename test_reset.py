@@ -30,11 +30,15 @@ print(f"   Data folder:    {om.get_data_folder()} (Existe: {'✅' if om.get_data
 print(f"   Config folder:  {om.get_config_folder()} (Existe: {'✅' if om.get_config_folder().exists() else '❌'})")
 print(f"   Cache folder:   {om.get_cache_folder()} (Existe: {'✅' if om.get_cache_folder().exists() else '❌'})")
 
-# 2. Arquivos de autenticação
+# 2. Credenciais (v2 guarda no banco; auth.json é legado)
 auth_file = om.get_auth_file()
-print("\n🔑 Arquivo de Autenticação Ativo:")
-print(f"   Caminho: {auth_file}")
-print(f"   Existe:  {'✅' if auth_file.exists() else '❌'}")
+creds = om.get_credential_count()
+print("\n🔑 Credenciais da Conta:")
+if creds is None:
+    print("   Tabela credential: ⚪ banco ausente ou ilegível")
+else:
+    print(f"   Tabela credential: {'✅' if creds else '⚪'} {creds} credencial(is) em opencode.db")
+print(f"   auth.json (legado): {'✅' if auth_file.exists() else '⚪ ausente'} {auth_file}")
 
 # 3. Snapshot DPAPI (Token Guard do C++)
 snap_dir = om.get_token_snapshot_dir()
@@ -56,7 +60,7 @@ print("\n" + "="*70)
 print("💡 FLUXO REAL DO RESET (IGUAL AO C++ ORIGINAL):")
 print("   1. Para o OpenCode (stopApp)")
 print("   2. Arquiva os chats em: Desktop/opencode_chats_archiviate/<timestamp>")
-print("   3. Faz backup e deleta os tokens (clearTokens)")
+print("   3. Deleta os tokens (clearTokens) — no v2 vão junto com o opencode.db")
 print("   4. Remove snapshot DPAPI (tokenDropSnapshot) para não restaurar sessão")
 print("   5. Limpa pasta de cache: ~/.cache/opencode (clearCache)")
 print("   6. Rotaciona IP via WARP: disconnect → delete → new → proxy setup → connect")

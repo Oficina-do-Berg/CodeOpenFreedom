@@ -1039,12 +1039,39 @@ class OpenCodeManager:
         return Path.home() / ".cache" / "opencode"
 
     def get_auth_file(self) -> Path:
-        """auth.json é o único arquivo de autenticação de conta.
+        """Caminho do auth.json legado (versões antigas do OpenCode).
+
+        A partir do v2 as credenciais são linhas da tabela `credential` dentro
+        do opencode.db, então este arquivo normalmente não existe. O deep reset
+        continua deslogando de verdade porque apaga o banco inteiro junto.
 
         service.json é a senha local do sidecar do v2; nunca deve ser
         tocado por rotação/reset.
         """
         return self.get_data_folder() / "auth.json"
+
+    def get_credential_count(self) -> Optional[int]:
+        """Quantas credenciais existem no opencode.db (somente leitura).
+
+        Retorna None quando o banco não existe ou não pode ser lido; 0 já
+        significa "banco presente, nenhuma conta salva".
+        """
+        db_file = self.get_data_folder() / "opencode.db"
+        if not db_file.exists():
+            return None
+
+        try:
+            # mode=ro: nunca cria, altera ou trava o banco do OpenCode
+            uri = f"file:{db_file.as_posix()}?mode=ro"
+            connection = sqlite3.connect(uri, uri=True, timeout=2)
+            try:
+                row = connection.execute("SELECT COUNT(*) FROM credential").fetchone()
+                return int(row[0]) if row else None
+            finally:
+                connection.close()
+        except sqlite3.Error as e:
+            logger.debug(f"Banco de credenciais indisponível: {e}")
+            return None
 
     def get_token_snapshot_dir(self) -> Path:
         return Path(os.environ.get("LOCALAPPDATA", "")) / "opencode-infinite" / "auth_snapshot"

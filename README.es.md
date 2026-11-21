@@ -179,7 +179,7 @@ Chequeo de salud de solo lectura: no inicia, no rota ni borra nada.
 ```cmd
 python cli.py --doctor
 ```
-Muestra la ruta de configuración, el estado de WARP, tu IP actual, el binario de OpenCode, los PIDs en ejecución, la última sesión/modelo y si existe `auth.json`.
+Muestra la ruta de configuración, el estado de WARP, tu IP actual, el binario de OpenCode, los PIDs en ejecución, la última sesión/modelo y cuántas credenciales hay en `opencode.db` (`auth.json` es legado y en v2 normalmente no existe).
 
 ---
 

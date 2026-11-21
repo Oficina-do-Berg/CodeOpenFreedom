@@ -555,8 +555,14 @@ class CodeOpenCLI:
 
         data = self.opencode.get_data_folder()
         auth = self.opencode.get_auth_file()
+        creds = self.opencode.get_credential_count()
         print(f"  Dados         : {mark(data.exists())} {data}")
-        print(f"  auth.json     : {mark(auth.exists())} {auth}")
+        if creds is None:
+            print(f"  Credenciais   : {DIM_WHITE}nao verificavel (sem opencode.db){RESET}")
+        else:
+            print(f"  Credenciais   : {mark(creds > 0)} {creds} em opencode.db")
+        print(f"  auth.json     : {DIM_WHITE}legado ({'presente' if auth.exists() else 'ausente'}){RESET}"
+              f" {DIM_WHITE}- o reset apaga as credenciais junto com o banco{RESET}")
 
         print()
         print(f"  {DIM_WHITE}{'─' * 62}{RESET}")
