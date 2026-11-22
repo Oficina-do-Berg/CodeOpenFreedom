@@ -48,3 +48,6 @@ desktop.ini
 *.tmp
 *.bak
 *.old
+
+# Demos HTML soltos (landing pages, jogos) - não fazem parte do pacote Python
+demos/
