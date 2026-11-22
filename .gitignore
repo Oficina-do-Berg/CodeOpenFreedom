@@ -51,3 +51,6 @@ desktop.ini
 
 # Demos HTML soltos (landing pages, jogos) - não fazem parte do pacote Python
 demos/
+
+# Testes
+.pytest_cache/

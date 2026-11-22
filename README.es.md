@@ -181,6 +181,17 @@ python cli.py --doctor
 ```
 Muestra la ruta de configuración, el estado de WARP, tu IP actual, el binario de OpenCode, los PIDs en ejecución, la última sesión/modelo y cuántas credenciales hay en `opencode.db` (`auth.json` es legado y en v2 normalmente no existe).
 
+### Pruebas (`pytest`)
+
+```cmd
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+`pytest` recolecta únicamente la carpeta `tests/`, que envuelve los chequeos seguros de `test_fluxo.py` y `test_orquestrador.py` en casos individuales. Ninguno de ellos rota WARP, abre el TUI ni toca credenciales.
+
+Los scripts de la raíz (`test_sistema.py`, `test_reset.py`, `test_correcao.py`) siguen siendo diagnósticos manuales: sí inspeccionan procesos y el banco real, y algunos ejecutan código al importarse, por eso quedan fuera de la recolección automática.
+
 ---
 
 ## Estructura del Repositorio
@@ -205,6 +216,11 @@ CodeOpenFreedom/
 ├── INICIAR.bat              # Lanzador ejecutable en lote de un solo clic
 ├── INSTALAR.bat             # Verificador de entorno e instalador de dependencias
 ├── requirements.txt         # Requisitos mínimos de dependencias (psutil, requests)
+├── requirements-dev.txt     # Dependencias de desarrollo (pytest, ruff)
+├── pytest.ini               # Configuración de pytest: solo recolecta tests/
+├── tests/                   # Suite aislada que envuelve los chequeos seguros
+├── test_fluxo.py            # Chequeos seguros del flujo (sin rotar WARP)
+├── test_orquestrador.py     # Flujo de desbloqueo con componentes falsos
 ├── test_sistema.py          # Diagnóstico ambiental y comprobación de salud
 ├── test_reset.py            # Validación de rutinas de reinicio y respaldo
 └── README.md                # Documentación técnica oficial (Inglés por defecto)
