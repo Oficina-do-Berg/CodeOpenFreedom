@@ -119,6 +119,28 @@ def test_binary_sources_are_packed_untouched(tmp_path):
     assert packer.payload_bytes(imagen, "assets/preview.png") == contenido
 
 
+def test_a_crlf_checkout_is_archived_as_lf(tmp_path, monkeypatch):
+    """El caso real: un clone de Windows deja todo en CRLF y el tar sale en LF."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "INICIAR.sh").write_bytes(b"#!/usr/bin/env bash\r\necho hola\r\n")
+    (repo / "main.py").write_bytes(b"print('hola')\r\n")
+    monkeypatch.setattr(packer, "BASE_DIR", repo)
+    monkeypatch.setattr(packer, "INCLUDE_FILES", ("INICIAR.sh", "main.py"))
+    monkeypatch.setattr(packer, "INCLUDE_DIRS", ())
+
+    raw, cantidad = packer.build_archive()
+
+    assert cantidad == 2
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
+        miembros = {member.name: member for member in tar.getmembers()}
+        datos = {name: tar.extractfile(miembro).read() for name, miembro in miembros.items()}
+
+    assert datos["INICIAR.sh"] == b"#!/usr/bin/env bash\necho hola\n"
+    assert datos["main.py"] == b"print('hola')\n"
+    assert miembros["INICIAR.sh"].mode == 0o755
+
+
 def test_verification_rejects_a_file_without_payload(tmp_path):
     roto = tmp_path / "roto.run"
     roto.write_text("#!/usr/bin/env bash\nset -euo pipefail\n", encoding="utf-8")
