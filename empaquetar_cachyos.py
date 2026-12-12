@@ -63,6 +63,8 @@ EXCLUDE_DIRS = {
     "zcode-quota-panel",
 }
 EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".log", ".tmp", ".bak", ".old", ".swp", ".swo"}
+# Archivos cuyo contenido se normaliza a LF antes de empaquetar.
+TEXT_SUFFIXES = {".sh", ".py", ".md", ".txt", ".json", ".toml", ".ini", ".cfg"}
 
 # Script que se ejecuta al abrir el .run. Es la cabecera del archivo final.
 LAUNCHER = r"""#!/usr/bin/env bash
@@ -181,6 +183,19 @@ def iter_payload_files():
             yield path, relative.as_posix()
 
 
+def payload_bytes(path: Path, arcname: str) -> bytes:
+    """Contenido a empaquetar, con CRLF normalizado en los archivos de texto.
+
+    Un checkout de Windows puede dejar los ``.sh`` con CRLF y entonces el
+    lanzador instalado falla con ``bad interpreter``. El payload siempre viaja
+    en LF, sin importar cómo esté el árbol de trabajo.
+    """
+    data = path.read_bytes()
+    if Path(arcname).suffix.lower() in TEXT_SUFFIXES:
+        data = data.replace(b"\r\n", b"\n")
+    return data
+
+
 def build_archive() -> tuple:
     """Crea el tar.gz en memoria y devuelve (bytes, cantidad de archivos)."""
     buffer = io.BytesIO()
@@ -188,12 +203,13 @@ def build_archive() -> tuple:
 
     with tarfile.open(fileobj=buffer, mode="w:gz", compresslevel=9) as tar:
         for path, arcname in files:
+            data = payload_bytes(path, arcname)
             info = tar.gettarinfo(str(path), arcname=arcname)
             info.uid = info.gid = 0
             info.uname = info.gname = ""
             info.mode = 0o755 if path.suffix == ".sh" else 0o644
-            with path.open("rb") as handle:
-                tar.addfile(info, handle)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
 
     return buffer.getvalue(), len(files)
 

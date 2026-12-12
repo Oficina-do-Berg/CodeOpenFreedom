@@ -104,6 +104,21 @@ def test_verification_lists_every_packaged_file(run_file, archive):
     assert len(packer.verify_run_file(run_file)) == cantidad
 
 
+def test_crlf_sources_are_packed_as_lf(tmp_path):
+    script = tmp_path / "lanzador.sh"
+    script.write_bytes(b"#!/usr/bin/env bash\r\necho hola\r\n")
+
+    assert packer.payload_bytes(script, "lanzador.sh") == b"#!/usr/bin/env bash\necho hola\n"
+
+
+def test_binary_sources_are_packed_untouched(tmp_path):
+    imagen = tmp_path / "preview.png"
+    contenido = b"\x89PNG\r\n\x1a\n\r\n"
+    imagen.write_bytes(contenido)
+
+    assert packer.payload_bytes(imagen, "assets/preview.png") == contenido
+
+
 def test_verification_rejects_a_file_without_payload(tmp_path):
     roto = tmp_path / "roto.run"
     roto.write_text("#!/usr/bin/env bash\nset -euo pipefail\n", encoding="utf-8")
