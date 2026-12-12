@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ZCode · Panel de cuota</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --panel: #12151d;
+    --panel-2: #171b25;
+    --line: #232838;
+    --text: #e9ecf4;
+    --muted: #8b93a7;
+    --accent: #7c9cff;
+    --ok: #43d39e;
+    --warn: #ffb454;
+    --bad: #ff6b6b;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(900px 500px at 15% -10%, #1b2340 0%, transparent 60%),
+      radial-gradient(700px 400px at 100% 0%, #16283a 0%, transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+    padding: 32px 20px 60px;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; }
+  header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 26px; flex-wrap: wrap; }
+  h1 { font-size: 22px; margin: 0 0 6px; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 7px;
+    border: 1px solid var(--line); background: var(--panel);
+    padding: 6px 12px; border-radius: 999px; font-size: 12px; color: var(--muted);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+  .dot.bad { background: var(--bad); }
+  .dot.warn { background: var(--warn); }
+
+  button {
+    font: inherit; cursor: pointer; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--text); padding: 9px 14px; font-size: 13px;
+    transition: .15s ease;
+  }
+  button:hover:not(:disabled) { border-color: #38405a; background: #1d2230; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: linear-gradient(180deg, #6f8fff, #5b7bf0); border-color: #6f8fff; color: #0a0d14; font-weight: 650; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  button.danger { border-color: #3a2430; color: #ffb3b3; }
+  button.danger:hover:not(:disabled) { background: #2a1a22; }
+
+  .grid { display: grid; gap: 16px; }
+  .card {
+    background: linear-gradient(180deg, rgba(255,255,255,0.02), transparent), var(--panel);
+    border: 1px solid var(--line); border-radius: var(--radius); padding: 20px;
+  }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .09em; color: var(--muted); margin: 0 0 14px; font-weight: 600; }
+
+  .plan-row { display: flex; justify-content: space-between; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+  .plan-name { font-size: 19px; font-weight: 650; letter-spacing: -0.01em; }
+  .plan-desc { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .badge { font-size: 11px; padding: 4px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .badge.active { color: var(--ok); border-color: #1e4033; background: #0f2018; }
+
+  .meters { display: grid; gap: 14px; margin-top: 18px; }
+  .meter { background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .meter-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; margin-bottom: 9px; }
+  .meter-model { font-weight: 600; font-size: 14px; }
+  .meter-pct { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); }
+  .bar { height: 8px; border-radius: 999px; background: #0a0c11; overflow: hidden; border: 1px solid #1b1f2b; }
+  .bar > i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #5b7bf0, #7c9cff); transition: width .4s ease; }
+  .bar > i.warn { background: linear-gradient(90deg, #d08a2e, #ffb454); }
+  .bar > i.bad { background: linear-gradient(90deg, #c94a4a, #ff6b6b); }
+  .meter-foot { display: flex; justify-content: space-between; gap: 10px; margin-top: 9px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+  .mono { font-variant-numeric: tabular-nums; }
+
+  .reset-box { display: grid; gap: 12px; }
+  .note {
+    font-size: 13px; line-height: 1.55; color: var(--muted);
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
+  }
+  .note strong { color: var(--text); font-weight: 600; }
+  .note.bad { border-color: #3a2430; background: #1b1218; color: #ffc2c2; }
+  .note.warn { border-color: #3b3021; background: #1d1811; color: #ffd9a8; }
+  .note.ok { border-color: #1e4033; background: #0f2018; color: #b6f0da; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+
+  pre {
+    margin: 0; padding: 12px; border-radius: 10px; background: #0a0c11; border: 1px solid var(--line);
+    color: #a9b4cc; font-size: 11.5px; line-height: 1.5; overflow: auto; max-height: 220px; white-space: pre-wrap; word-break: break-word;
+  }
+  .row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; padding: 7px 0; border-bottom: 1px dashed #1e2230; }
+  .row:last-child { border-bottom: 0; }
+  .row span:first-child { color: var(--muted); }
+  .row span:last-child { text-align: right; }
+  .loading { opacity: .55; transition: opacity .2s; }
+  footer { margin-top: 22px; color: #5d6478; font-size: 12px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Panel de cuota · ZCode</h1>
+      <div class="sub" id="account">Leyendo credenciales…</div>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <span class="chip"><span class="dot" id="statusDot"></span><span id="statusText">Cargando</span></span>
+      <button class="primary" id="refresh">Actualizar</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="card" id="planCard">
+      <h2>Plan actual</h2>
+      <div class="plan-row">
+        <div>
+          <div class="plan-name" id="planName">—</div>
+          <div class="plan-desc" id="planDesc">—</div>
+        </div>
+        <span class="badge" id="planBadge">—</span>
+      </div>
+      <div class="meters" id="meters"></div>
+      <div id="planExtra" style="margin-top:16px"></div>
+    </section>
+
+    <section class="card">
+      <h2>Reset de cuota</h2>
+      <div class="reset-box">
+        <div class="note" id="resetNote">Consultando tickets de reset…</div>
+        <div class="actions">
+          <button id="checkReset">Consultar tickets</button>
+          <button id="use5h" class="primary" disabled>Usar reset 5 h</button>
+          <button id="useWeek" class="primary" disabled>Usar reset semanal</button>
+          <button id="askTicket">Pedir ticket</button>
+        </div>
+        <pre id="resetRaw">Sin datos.</pre>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Diagnóstico</h2>
+      <div class="row"><span>Usuario ZCode</span><span class="mono" id="diagUser">—</span></div>
+      <div class="row"><span>Proveedor activo</span><span class="mono" id="diagProvider">—</span></div>
+      <div class="row"><span>Suscripciones Coding Plan</span><span class="mono" id="diagSubs">—</span></div>
+      <div class="row"><span>Origen del balance</span><span class="mono" id="diagSource">—</span></div>
+      <div class="row"><span>Reinicio diario</span><span class="mono" id="diagReset">—</span></div>
+      <div class="row"><span>Fin del período de prueba</span><span class="mono" id="diagTrial">—</span></div>
+    </section>
+  </div>
+
+  <footer>
+    Panel local. Consulta la API oficial con tus propias credenciales; no modifica archivos de ZCode.<br />
+    La cuota del Start Plan (Today's balance) es diaria y la reinicia el servidor: no existe botón para forzarla.
+  </footer>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+
+const nf = new Intl.NumberFormat("es-AR");
+
+function fmtTokens(n) {
+  if (n === null || n === undefined || Number.isNaN(n)) return "—";
+  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 2) + "M";
+  if (n >= 1_000) return (n / 1_000).toFixed(n % 1_000 === 0 ? 0 : 1) + "k";
+  return nf.format(n);
+}
+
+function fmtDate(ms) {
+  if (!ms) return "—";
+  return new Date(ms).toLocaleString("es-AR", { dateStyle: "medium", timeStyle: "short" });
+}
+
+function fmtDuration(ms) {
+  if (ms === null || ms === undefined) return "—";
+  if (ms <= 0) return "vencido";
+  const h = Math.floor(ms / 3_600_000);
+  const m = Math.floor((ms % 3_600_000) / 60_000);
+  return h > 0 ? `${h} h ${m} min` : `${m} min`;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function setStatus(kind, text) {
+  $("statusDot").className = "dot " + kind;
+  $("statusText").textContent = text;
+}
+
+function renderMeters(balances) {
+  const box = $("meters");
+  box.innerHTML = "";
+  if (!balances || balances.length === 0) {
+    box.innerHTML = '<div class="note">Sin datos de balance.</div>';
+    return;
+  }
+  for (const b of balances) {
+    const pct = Math.max(0, Math.min(100, b.percentUsed ?? 0));
+    const cls = pct >= 90 ? "bad" : pct >= 70 ? "warn" : "";
+    const el = document.createElement("div");
+    el.className = "meter";
+    el.innerHTML = `
+      <div class="meter-head">
+        <span class="meter-model">${esc(b.model)}</span>
+        <span class="meter-pct mono">${pct.toFixed(1)}% usado</span>
+      </div>
+      <div class="bar"><i class="${cls}" style="width:${pct}%"></i></div>
+      <div class="meter-foot">
+        <span class="mono">${fmtTokens(b.used)} usados · ${fmtTokens(b.remaining)} restantes de ${fmtTokens(b.total)}</span>
+        <span>${b.msToPeriodEnd ? "reinicia en " + fmtDuration(b.msToPeriodEnd) : ""}</span>
+      </div>`;
+    box.appendChild(el);
+  }
+}
+
+function renderReset(r) {
+  const note = $("resetNote");
+  const okFive = Array.isArray(r.availableFiveHour) ? r.availableFiveHour.length : 0;
+  const okWeek = Array.isArray(r.availableWeek) ? r.availableWeek.length : 0;
+
+  if (r.supported) {
+    note.className = "note " + (okFive + okWeek > 0 ? "ok" : "warn");
+    note.innerHTML = okFive + okWeek > 0
+      ? `Tickets disponibles: <strong>${okFive}</strong> de 5 horas y <strong>${okWeek}</strong> semanales.`
+      : "La cuenta soporta reset, pero <strong>no hay tickets disponibles</strong> ahora.";
+  } else if (r.code === 3101) {
+    note.className = "note bad";
+    note.innerHTML = "<strong>Tu cuenta no tiene Coding Plan.</strong> El reset (5 h / semanal) es exclusivo de los planes de pago. El Start Plan se reinicia solo, todos los días.";
+  } else if (r.code === 3103 || r.code === 401) {
+    note.className = "note bad";
+    note.innerHTML = "El servidor rechazó la autenticación del reset. Probablemente el token de Z.ai esté vencido: abrí ZCode y volvé a iniciar sesión.";
+  } else {
+    note.className = "note warn";
+    note.innerHTML = `No se pudo consultar el reset${r.message ? ": <strong>" + esc(r.message) + "</strong>" : "."}`;
+  }
+
+  $("use5h").disabled = !(r.supported && okFive > 0);
+  $("useWeek").disabled = !(r.supported && okWeek > 0);
+  $("resetRaw").textContent = JSON.stringify(
+    { httpStatus: r.httpStatus, code: r.code, message: r.message, availableFiveHour: r.availableFiveHour, availableWeek: r.availableWeek },
+    null, 2,
+  );
+}
+
+function render(s) {
+  state = s;
+
+  const user = s.account?.userId ?? "—";
+  $("account").textContent = `Cuenta ${user} · ${s.account?.provider ?? ""}`;
+
+  const plan = s.balance?.plan;
+  $("planName").textContent = plan?.name ?? "Sin plan detectado";
+  $("planDesc").textContent = plan?.description ?? "";
+  const badge = $("planBadge");
+  badge.textContent = plan?.status ?? "—";
+  badge.className = "badge" + (plan?.status === "active" ? " active" : "");
+
+  renderMeters(s.balance?.balances ?? []);
+
+  const trialEnd = plan?.endsAt ? `Fin del trial: ${fmtDate(plan.endsAt)}` : "";
+  $("planExtra").innerHTML = plan
+    ? `<div class="note">${trialEnd}${s.balance?.source === "log" ? "<br>Datos leídos del último registro local del host (la API rechazó la consulta directa)." : ""}</div>`
+    : "";
+
+  renderReset(s.reset ?? {});
+
+  $("diagUser").textContent = user;
+  $("diagProvider").textContent = s.account?.provider ?? "—";
+  $("diagSubs").textContent = s.codingPlan?.subscriptions === null ? "—" : String(s.codingPlan?.subscriptions ?? "—");
+  $("diagSource").textContent = s.balance?.source === "api" ? "API en vivo" : s.balance?.source === "log" ? "log del host" : "—";
+
+  const first = s.balance?.balances?.[0];
+  $("diagReset").textContent = first?.periodEnd ? fmtDate(first.periodEnd) + ` (en ${fmtDuration(first.msToPeriodEnd)})` : "—";
+  $("diagTrial").textContent = plan?.endsAt ? fmtDate(plan.endsAt) : "—";
+
+  if (s.balance?.source === "api") setStatus("ok", "Conectado");
+  else if (s.balance) setStatus("warn", "Datos desde log");
+  else setStatus("bad", "Sin datos");
+}
+
+async function loadState() {
+  document.body.classList.add("loading");
+  setStatus("warn", "Consultando");
+  try {
+    const res = await fetch("/api/state", { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "error");
+    render(data);
+  } catch (e) {
+    setStatus("bad", "Error");
+    $("resetNote").className = "note bad";
+    $("resetNote").textContent = "No se pudo leer el estado: " + e.message;
+  } finally {
+    document.body.classList.remove("loading");
+  }
+}
+
+async function post(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body ?? {}),
+  });
+  return { status: res.status, data: await res.json() };
+}
+
+$("refresh").addEventListener("click", loadState);
+
+$("checkReset").addEventListener("click", async () => {
+  $("resetRaw").textContent = "Consultando…";
+  const { data } = await post("/api/reset/status");
+  $("resetRaw").textContent = JSON.stringify(data, null, 2);
+  loadState();
+});
+
+$("use5h").addEventListener("click", async () => {
+  if (!confirm("¿Usar 1 ticket de reset de 5 horas? Esta acción no se puede deshacer.")) return;
+  $("resetRaw").textContent = "Ejecutando reset de 5 horas…";
+  const { data } = await post("/api/reset/use", { resetType: "FIVE_HOUR" });
+  $("resetRaw").textContent = JSON.stringify(data, null, 2);
+  setTimeout(loadState, 1200);
+});
+
+$("useWeek").addEventListener("click", async () => {
+  if (!confirm("¿Usar 1 ticket de reset semanal? Esta acción no se puede deshacer.")) return;
+  $("resetRaw").textContent = "Ejecutando reset semanal…";
+  const { data } = await post("/api/reset/use", { resetType: "WEEK" });
+  $("resetRaw").textContent = JSON.stringify(data, null, 2);
+  setTimeout(loadState, 1200);
+});
+
+$("askTicket").addEventListener("click", async () => {
+  $("resetRaw").textContent = "Solicitando ticket al servidor…";
+  const { data } = await post("/api/reset/opportunity");
+  $("resetRaw").textContent = JSON.stringify(data, null, 2);
+  setTimeout(loadState, 1200);
+});
+
+loadState();
+setInterval(() => { if (!document.hidden) loadState(); }, 60_000);
+</script>
+</body>
+</html>
