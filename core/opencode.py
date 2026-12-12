@@ -77,6 +77,18 @@ class OpenCodeManager:
 
     def _find_real_binary(self) -> Optional[str]:
         """Executáveis reais do OpenCode, na ordem em que o main os prefere."""
+        if os.name != "nt":
+            candidates = [
+                Path.home() / ".opencode" / "bin" / "opencode",
+                Path.home() / ".local" / "bin" / "opencode",
+                Path("/usr/local/bin/opencode"),
+                Path("/usr/bin/opencode"),
+            ]
+            for candidate in candidates:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate)
+            return None
+
         appdata = Path(os.environ.get("APPDATA", ""))
         local = Path(os.environ.get("LOCALAPPDATA", ""))
         program_files = Path(os.environ.get("ProgramFiles", ""))
@@ -160,7 +172,12 @@ class OpenCodeManager:
 
         tokens = list(parts)[1:]
         # No node, o primeiro argumento é o script (ex.: opencode.js)
-        while tokens and tokens[0].lower().endswith((".exe", ".cmd", ".bat", ".js", ".mjs", ".cjs")):
+        while tokens:
+            first = tokens[0].lower().replace("\\", "/").rstrip("/")
+            is_opencode_script = first.endswith("/bin/opencode") or "/@opencode/" in first
+            if not (first.endswith((".exe", ".cmd", ".bat", ".js", ".mjs", ".cjs"))
+                    or is_opencode_script):
+                break
             tokens = tokens[1:]
 
         for token in tokens:
@@ -210,8 +227,10 @@ class OpenCodeManager:
             self._pid_create_time = None
 
         excluded_names = {
-            "python.exe", "pythonw.exe", "cmd.exe", "powershell.exe",
-            "pwsh.exe", "conhost.exe", "windowsterminal.exe", "code.exe",
+            "python.exe", "pythonw.exe", "python", "python3", "cmd.exe",
+            "powershell.exe", "pwsh.exe", "conhost.exe", "windowsterminal.exe",
+            "code.exe", "bash", "zsh", "fish", "konsole", "kitty", "alacritty",
+            "gnome-terminal-server", "xfce4-terminal", "xterm",
         }
 
         try:
@@ -228,7 +247,7 @@ class OpenCodeManager:
                     is_tui = False
                     if name in ("opencode.exe", "opencode", "opencode.cmd"):
                         is_tui = self._is_tui_cmdline(parts)
-                    elif "node" in name and any(
+                    elif ("node" in name or "bun" in name) and any(
                         marker in low
                         for marker in ("opencode.js", "bin/opencode", "bin\\opencode", "@opencode")
                     ):
@@ -569,6 +588,18 @@ class OpenCodeManager:
         logger.info(f"⏹️ Parando OpenCode TUI (PID {target})...")
         self._kill_tree(target)
 
+        # Linux starts the TUI in its own terminal window; close that window
+        # too after terminating OpenCode. On Windows both PIDs are the same.
+        if self.process and self.process.pid != target and self.process.poll() is None:
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    self.process.kill()
+                except OSError:
+                    pass
+
         # espera o processo sumir para o start() não recusar em seguida
         deadline = time.time() + 5
         while time.time() < deadline and psutil.pid_exists(target):
@@ -789,6 +820,16 @@ class OpenCodeManager:
         cmd = [self.opencode_path] + args
         env = self._build_env(proxy_url)
         creationflags = _CREATE_NEW_CONSOLE if os.name == "nt" else 0
+        launch_cmd = cmd
+        if os.name != "nt":
+            launch_cmd = self._terminal_command(cmd)
+            if not launch_cmd:
+                logger.error(
+                    "❌ Não encontrei um emulador de terminal gráfico. "
+                    "Instale Konsole, Kitty, Alacritty, GNOME Terminal, "
+                    "XFCE Terminal ou xterm."
+                )
+                return False
 
         try:
             logger.info(
@@ -797,22 +838,38 @@ class OpenCodeManager:
                 + (" (--continue)" if continue_session else "")
             )
             self.process = subprocess.Popen(
-                cmd,
+                launch_cmd,
                 cwd=self.working_dir,
                 env=env,
                 creationflags=creationflags,
             )
-            self.pid = self.process.pid
+            self.pid = self.process.pid if os.name == "nt" else None
             try:
-                self._pid_create_time = psutil.Process(self.pid).create_time()
+                self._pid_create_time = (
+                    psutil.Process(self.pid).create_time() if self.pid else None
+                )
             except Exception:
                 self._pid_create_time = None
 
             # um TUI que morre em 2 s é argumento inválido (ex.: --continue sem sessão)
             time.sleep(2.0)
             returncode = self.process.poll()
-            if returncode is not None:
+            if os.name != "nt":
+                self.pid = self.find_running_pid(only_dir=self.working_dir)
+                if self.pid:
+                    try:
+                        self._pid_create_time = psutil.Process(self.pid).create_time()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        self._pid_create_time = None
+
+            if returncode is not None or (os.name != "nt" and self.pid is None):
                 logger.warning(f"⚠️ OpenCode fechou imediatamente (rc={returncode})")
+                if os.name != "nt" and self.process and self.process.poll() is None:
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
                 self.pid = None
                 self.process = None
                 self._pid_create_time = None
@@ -833,6 +890,45 @@ class OpenCodeManager:
             self.pid = None
             self.process = None
             return False
+
+    def _terminal_command(self, command: List[str]) -> Optional[List[str]]:
+        """Open the OpenCode TUI in a separate Linux terminal window."""
+        cwd = self.working_dir or os.getcwd()
+        terminals = (
+            ("konsole", ["--separate", "--nofork", "--workdir", cwd, "-e", *command]),
+            ("kitty", ["--directory", cwd, *command]),
+            ("alacritty", ["--working-directory", cwd, "-e", *command]),
+            ("gnome-terminal", ["--wait", f"--working-directory={cwd}", "--", *command]),
+            ("xfce4-terminal", ["--disable-server", f"--working-directory={cwd}", "--execute", *command]),
+            ("xterm", ["-e", *command]),
+        )
+        for executable, args in terminals:
+            path = shutil.which(executable)
+            if path:
+                return [path, *args]
+        return None
+
+    @staticmethod
+    def _app_data_root() -> Path:
+        if os.name == "nt":
+            return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+
+    @staticmethod
+    def _desktop_dir() -> Path:
+        if os.name != "nt" and shutil.which("xdg-user-dir"):
+            try:
+                result = subprocess.run(
+                    ["xdg-user-dir", "DESKTOP"], capture_output=True, text=True,
+                    timeout=3, check=False
+                )
+                candidate = Path(result.stdout.strip())
+                if result.returncode == 0 and candidate.is_absolute():
+                    return candidate
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        desktop = Path.home() / "Desktop"
+        return desktop if desktop.is_dir() else Path.home()
 
     # --------------------------------------------------------------- probe/resume
     # Probe: rota que respondeu com erro passageiro (429) também é descartada;
@@ -1030,13 +1126,13 @@ class OpenCodeManager:
 
     # ------------------------------------------------------------------- pastas
     def get_config_folder(self) -> Path:
-        return Path.home() / ".config" / "opencode"
+        return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode"
 
     def get_data_folder(self) -> Path:
-        return Path.home() / ".local" / "share" / "opencode"
+        return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "opencode"
 
     def get_cache_folder(self) -> Path:
-        return Path.home() / ".cache" / "opencode"
+        return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "opencode"
 
     def get_auth_file(self) -> Path:
         """Caminho do auth.json legado (versões antigas do OpenCode).
@@ -1074,10 +1170,13 @@ class OpenCodeManager:
             return None
 
     def get_token_snapshot_dir(self) -> Path:
-        return Path(os.environ.get("LOCALAPPDATA", "")) / "opencode-infinite" / "auth_snapshot"
+        return self._app_data_root() / "opencode-infinite" / "auth_snapshot"
 
     def get_token_snapshot_file(self) -> Path:
         return self.get_token_snapshot_dir() / "auth.dpapi"
+
+    def get_auth_backup_root(self) -> Path:
+        return self._app_data_root() / "opencode-infinite" / "backup" / "auth"
 
     def get_chat_files(self) -> List[Path]:
         data_folder = self.get_data_folder()
@@ -1118,10 +1217,7 @@ class OpenCodeManager:
 
         try:
             timestamp = time.strftime("%Y%m%d_%H%M%S")
-            backup_dir = (
-                Path(os.environ.get("LOCALAPPDATA", ""))
-                / "opencode-infinite" / "backup" / "auth" / timestamp
-            )
+            backup_dir = self.get_auth_backup_root() / timestamp
             backup_dir.mkdir(parents=True, exist_ok=True)
             backup_file = backup_dir / auth_file.name
             shutil.copy2(auth_file, backup_file)
@@ -1204,7 +1300,7 @@ class OpenCodeManager:
     def deep_reset(self, archive_root: Optional[Path] = None) -> bool:
         """Arquiva chats, limpa tokens/cache. O caller reabre o OpenCode."""
         if archive_root is None:
-            archive_root = Path.home() / "Desktop" / "opencode_chats_archiviate"
+            archive_root = self._desktop_dir() / "opencode_chats_archiviate"
 
         reason = "user action: Deep reset"
 
@@ -1297,10 +1393,7 @@ class OpenCodeManager:
             return False
 
     def list_backups(self) -> List[str]:
-        backup_dir = (
-            Path(os.environ.get("LOCALAPPDATA", ""))
-            / "opencode-infinite" / "backup" / "auth"
-        )
+        backup_dir = self.get_auth_backup_root()
         if not backup_dir.exists():
             return []
         backups = list(backup_dir.glob("**/auth.json"))

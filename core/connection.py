@@ -3,6 +3,7 @@ Gerenciamento de Conexões (WARP/Tor/Proxy)
 """
 
 import ipaddress
+import os
 import subprocess
 import requests
 import time
@@ -101,13 +102,6 @@ class ConnectionManager:
         except Exception:
             pass
         
-        # Tentar no local padrão de instalação
-        import os
-        warp_path = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
-        if os.path.exists(warp_path):
-            self.warp_cli = warp_path
-            return True
-        
         return False
     
     def connect_warp(self) -> Tuple[bool, str]:
@@ -149,7 +143,10 @@ class ConnectionManager:
     
     def warp_call(self, args: list, timeout: int = 10) -> subprocess.CompletedProcess:
         """Executa warp-cli com --accept-tos (igual ao original C++)"""
-        cmd = [self.warp_cli, '--accept-tos'] + args
+        cmd = [self.warp_cli]
+        if os.name == 'nt':
+            cmd.append('--accept-tos')
+        cmd += args
         try:
             result = subprocess.run(
                 cmd,
