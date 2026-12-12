@@ -102,6 +102,14 @@ def test_the_level_and_the_message_are_case_insensitive():
     assert build().classify_line(texto) == "rotate"
 
 
+def test_padding_between_words_does_not_hide_the_limit():
+    # El log puede traer espacios de más; clasificar sin normalizar los perdía.
+    texto = "timestamp=2026-12-12T10:00:00 level=ERROR msg=usage    limit   reached"
+
+    assert build().classify_line(texto) == "rotate"
+    assert build().classify_line("level=ERROR msg=http  \t 429") == "ask"
+
+
 def test_an_error_older_than_the_start_is_ignored():
     monitor = build()
     monitor.start_utc = "2026-12-12T12:00:00"

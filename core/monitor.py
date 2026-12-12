@@ -152,7 +152,7 @@ class LogMonitor:
         if match and self.start_utc and match.group(1) < self.start_utc:
             return None
 
-        low = line.lower()
+        low = " ".join(line.lower().split())
         if any(r.search(low) for r in self._noop_re):
             return 'noop'
         if any(r.search(low) for r in self._rotate_re):
