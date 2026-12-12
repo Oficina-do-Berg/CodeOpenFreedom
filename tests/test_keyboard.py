@@ -298,3 +298,25 @@ def test_flush_keys_stops_when_reading_fails(monkeypatch, posix):
     monkeypatch.setattr(keyboard.os, "read", fake_read)
 
     keyboard.flush_keys()
+
+
+def test_flush_keys_stops_at_end_of_input(monkeypatch, posix):
+    """En EOF select sigue diciendo "hay datos", pero os.read devuelve b"".
+
+    Sin un corte explícito el bucle de drenado giraría para siempre, así que la
+    prueba falla con un error en vez de colgarse si vuelve el bucle infinito.
+    """
+    lecturas = []
+    monkeypatch.setattr(keyboard, "key_available", lambda timeout=0: True)
+
+    def fake_read(fd, n):
+        lecturas.append(n)
+        if len(lecturas) > 5:
+            raise AssertionError("flush_keys no corta en EOF")
+        return b""
+
+    monkeypatch.setattr(keyboard.os, "read", fake_read)
+
+    keyboard.flush_keys()
+
+    assert lecturas == [1]

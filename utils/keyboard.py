@@ -76,6 +76,9 @@ def flush_keys():
 
     while key_available():
         try:
-            os.read(sys.stdin.fileno(), 1)
+            # At EOF select keeps reporting the descriptor as readable while
+            # os.read returns b"" forever, so stop on the empty read.
+            if not os.read(sys.stdin.fileno(), 1):
+                break
         except (OSError, ValueError):
             break
