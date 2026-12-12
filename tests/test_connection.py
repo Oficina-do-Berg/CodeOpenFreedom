@@ -90,9 +90,11 @@ def test_ip_key_normalizes_ipv4():
     assert ConnectionManager._ip_key(" 1.2.3.4 ") == "1.2.3.4"
 
 
-def test_ip_key_treats_an_ipv4_mapped_address_as_ipv6():
-    # ipaddress ve ::ffff:1.2.3.4 como IPv6, así que cae en el recorte /64.
-    assert ConnectionManager._ip_key("::ffff:1.2.3.4") == "::/64"
+def test_ip_key_unwraps_an_ipv4_mapped_address():
+    # ::ffff:1.2.3.4 es un IPv4 disfrazado: si se recortara por /64, todos
+    # esos valores darían "::/64" y dos IPs distintas parecerían iguales.
+    assert ConnectionManager._ip_key("::ffff:1.2.3.4") == "1.2.3.4"
+    assert ConnectionManager._ip_key("::ffff:1.2.3.4") != ConnectionManager._ip_key("::ffff:5.6.7.8")
 
 
 def test_ip_key_compares_ipv6_by_slash_64():

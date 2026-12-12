@@ -242,6 +242,10 @@ class ConnectionManager:
             return raw.lower()
 
         if addr.version == 6:
+            # ::ffff:1.2.3.4 é um IPv4 disfarçado: recortar /64 daria "::/64"
+            # para qualquer endereço, e dois IPs diferentes pareceriam iguais.
+            if addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
             return str(ipaddress.ip_network(f"{addr}/64", strict=False))
         return str(addr)
 
