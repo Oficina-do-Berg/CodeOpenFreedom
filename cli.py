@@ -71,6 +71,7 @@ TRANSLATIONS = {
         'rotate_ip': 'ROTACIONAR IP',
         'deep_reset': 'RESET PROFUNDO',
         'help': 'AJUDA',
+        'help_title': 'AJUDA - COMO USAR O CODEOPEN',
         'exit': 'SAIR',
         'navigate': 'Use W/S ou ↑/↓ | ENTER | ESC para sair',
         'press_key': 'Pressione qualquer tecla'
@@ -87,6 +88,7 @@ TRANSLATIONS = {
         'rotate_ip': 'ROTATE IP',
         'deep_reset': 'DEEP RESET',
         'help': 'HELP',
+        'help_title': 'HELP - HOW TO USE CODEOPEN',
         'exit': 'EXIT',
         'navigate': 'Use W/S or ↑/↓ | ENTER | ESC to exit',
         'press_key': 'Press any key'
@@ -436,7 +438,7 @@ class CodeOpenCLI:
     
     def show_help(self):
         self.clear_screen()
-        print(f"\n  {BOLD_RED}AJUDA - COMO USAR O CODEOPEN{RESET}")
+        print(f"\n  {BOLD_RED}{self.t('help_title')}{RESET}")
         print(f"  {DIM_WHITE}{'─' * 65}{RESET}\n")
         
         if self.lang == 'pt':
