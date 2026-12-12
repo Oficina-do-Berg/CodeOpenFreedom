@@ -978,6 +978,8 @@ class OpenCodeManager:
         low = f"{error_type} {message}".lower()
         return (
             "free-limit" in low
+            # o tipo vem em camelCase (FreeUsageLimitError), sem espaços
+            or "freeusagelimit" in low
             or "free usage limit" in low
             or "quota" in low
             or "usage limit" in low
