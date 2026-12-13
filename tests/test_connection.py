@@ -25,8 +25,65 @@ class FakeResponse:
         self.status_code = status_code
 
 
-def build(config=None):
-    return ConnectionManager(FakeConfig(config or {}))
+class FakeClock:
+    """Reloj falso: dormir avanza el tiempo en vez de esperar."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def ok(stdout="", stderr=""):
+    return subprocess.CompletedProcess([], returncode=0, stdout=stdout, stderr=stderr)
+
+
+def fail(stderr="boom", stdout=""):
+    return subprocess.CompletedProcess([], returncode=1, stdout=stdout, stderr=stderr)
+
+
+class FakeWarp:
+    """``warp-cli`` falso: guarda las llamadas y responde según un guion.
+
+    Una respuesta puede ser un ``CompletedProcess``, una lista de ellos (se
+    consume en orden y el último se repite) o una función sin argumentos.
+    """
+
+    def __init__(self, answers=None, default=None):
+        self.calls = []
+        self.timeouts = []
+        self.answers = dict(answers or {})
+        self.default = ok() if default is None else default
+
+    def __call__(self, args, timeout=10):
+        self.calls.append(list(args))
+        self.timeouts.append(timeout)
+
+        value = self.answers.get(" ".join(args), self.default)
+        if isinstance(value, list):
+            value = value.pop(0) if len(value) > 1 else value[0]
+        if callable(value):
+            value = value()
+        return value
+
+    def called(self, *args):
+        return list(args) in self.calls
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = FakeClock()
+    monkeypatch.setattr(connection_module.time, "time", fake.time)
+    monkeypatch.setattr(connection_module.time, "sleep", fake.sleep)
+    return fake
+
+
+def build(config=None, opencode=None):
+    return ConnectionManager(FakeConfig(config or {}), opencode_manager=opencode)
 
 
 # --- _parse_trace ---------------------------------------------------------
@@ -209,6 +266,17 @@ def test_warp_call_reports_a_timeout_instead_of_raising(monkeypatch):
     assert resultado.stderr == "timeout"
 
 
+def test_warp_call_turns_any_other_error_into_a_failed_result(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        raise RuntimeError("sin daemon")
+
+    monkeypatch.setattr(connection_module.subprocess, "run", fake_run)
+    resultado = build().warp_call(["status"])
+
+    assert resultado.returncode == 1
+    assert resultado.stderr == "sin daemon"
+
+
 def test_warp_call_uses_accept_tos_only_on_windows(monkeypatch):
     comandos = []
 
@@ -281,3 +349,450 @@ def test_status_marks_connected_only_when_a_method_is_set():
         "proxy_url": None,
         "connected": True,
     }
+
+
+# --- connect_warp / disconnect_warp -------------------------------------
+
+
+def test_connect_warp_stops_when_the_binary_is_missing():
+    manager = build()
+    manager.check_warp_installed = lambda: False
+
+    okv, mensaje = manager.connect_warp()
+
+    assert okv is False
+    assert mensaje == "WARP não está instalado"
+
+
+def test_connect_warp_publishes_the_ip_that_warp_up_validated():
+    manager = build()
+    manager.check_warp_installed = lambda: True
+
+    def fake_warp_up():
+        manager.current_ip = "2.2.2.2"
+        return True
+
+    manager.warp_up = fake_warp_up
+
+    okv, mensaje = manager.connect_warp()
+
+    assert okv is True
+    assert mensaje == "Conectado via WARP - IP: 2.2.2.2"
+
+
+def test_connect_warp_reports_when_the_trace_never_validates():
+    manager = build()
+    manager.check_warp_installed = lambda: True
+    manager.warp_up = lambda: False
+
+    okv, mensaje = manager.connect_warp()
+
+    assert okv is False
+    assert "trace" in mensaje
+
+
+def test_connect_warp_reports_an_exception_instead_of_raising():
+    manager = build()
+    manager.check_warp_installed = lambda: True
+
+    def boom():
+        raise RuntimeError("daemon morto")
+
+    manager.warp_up = boom
+
+    okv, mensaje = manager.connect_warp()
+
+    assert okv is False
+    assert mensaje == "daemon morto"
+
+
+def test_disconnect_warp_clears_the_state_on_success():
+    manager = build()
+    manager.current_method = "WARP"
+    manager.proxy_url = "http://127.0.0.1:40000"
+    manager.current_ip = "1.2.3.4"
+    manager.warp_call = FakeWarp()
+
+    okv, mensaje = manager.disconnect_warp()
+
+    assert okv is True
+    assert mensaje == "WARP desconectado"
+    assert manager.current_method is None
+    assert manager.proxy_url is None
+    assert manager.current_ip is None
+    assert manager.warp_call.calls == [["disconnect"]]
+
+
+def test_disconnect_warp_reports_the_error_but_still_clears_the_state():
+    manager = build()
+    manager.current_method = "WARP"
+    manager.proxy_url = "http://127.0.0.1:40000"
+    manager.warp_call = FakeWarp({"disconnect": fail("not connected")})
+
+    okv, mensaje = manager.disconnect_warp()
+
+    assert okv is False
+    assert "not connected" in mensaje
+    assert manager.current_method is None
+    assert manager.proxy_url is None
+
+
+def test_disconnect_warp_reports_an_exception_instead_of_raising():
+    manager = build()
+
+    def boom(args, timeout=10):
+        raise RuntimeError("cli sumiu")
+
+    manager.warp_call = boom
+
+    okv, mensaje = manager.disconnect_warp()
+
+    assert okv is False
+    assert mensaje == "cli sumiu"
+
+
+# --- warp_up ------------------------------------------------------------
+
+
+def test_warp_up_reuses_the_existing_registration(clock):
+    manager = build({"warp_port": 45678})
+    manager.warp_call = FakeWarp(
+        {
+            "registration show": ok("Registered: yes"),
+            "status": ok("Connected"),
+        }
+    )
+    manager.get_current_ip = lambda use_proxy=True: "3.3.3.3"
+
+    assert manager.warp_up() is True
+
+    assert not manager.warp_call.called("registration", "new")
+    assert manager.warp_call.called("tunnel", "protocol", "set", "MASQUE")
+    assert manager.warp_call.called("mode", "proxy")
+    assert manager.warp_call.called("proxy", "port", "45678")
+    assert manager.current_method == "WARP"
+    assert manager.proxy_url == "http://127.0.0.1:45678"
+    assert manager.current_ip == "3.3.3.3"
+
+
+def test_warp_up_creates_a_registration_when_it_is_missing(clock):
+    manager = build()
+    manager.warp_call = FakeWarp(
+        {
+            "registration show": ok("Registration Missing"),
+            "registration new": ok(),
+            "status": ok("Connected"),
+        }
+    )
+    manager.get_current_ip = lambda use_proxy=True: "4.4.4.4"
+
+    assert manager.warp_up() is True
+    assert manager.warp_call.called("registration", "new")
+    assert manager.warp_call.timeouts[manager.warp_call.calls.index(["registration", "new"])] == 15
+
+
+def test_warp_up_fails_when_the_new_registration_fails(clock):
+    manager = build()
+    manager.warp_call = FakeWarp(
+        {
+            "registration show": ok("Missing"),
+            "registration new": fail("backend down"),
+        }
+    )
+
+    assert manager.warp_up() is False
+    assert not manager.warp_call.called("mode", "proxy")
+
+
+def test_warp_up_fails_when_proxy_mode_is_rejected(clock):
+    manager = build()
+    manager.warp_call = FakeWarp({"mode proxy": fail("not allowed")})
+
+    assert manager.warp_up() is False
+    assert not manager.warp_call.called("proxy", "port", "40000")
+    assert manager.proxy_url is None
+
+
+def test_warp_up_fails_when_the_proxy_port_is_rejected(clock):
+    manager = build({"warp_port": 40123})
+    manager.warp_call = FakeWarp({"proxy port 40123": fail("port busy")})
+
+    assert manager.warp_up() is False
+    assert not manager.warp_call.called("connect")
+    assert manager.proxy_url is None
+
+
+def test_warp_up_gives_up_after_the_status_poll(clock):
+    manager = build()
+    manager.warp_call = FakeWarp(
+        {"registration show": ok("ok")},
+        default=ok("Disconnected"),
+    )
+
+    assert manager.warp_up() is False
+    assert manager.warp_call.calls.count(["status"]) == 25
+    assert manager.proxy_url is None
+    assert manager.current_method is None
+    assert clock.now == 1025.0
+
+
+def test_warp_up_fails_when_the_proxy_never_passes_the_trace(clock):
+    manager = build()
+    manager.warp_call = FakeWarp({"status": ok("Connected")})
+    llamadas = []
+
+    def no_ip(use_proxy=True):
+        llamadas.append(use_proxy)
+        return None
+
+    manager.get_current_ip = no_ip
+
+    assert manager.warp_up() is False
+    assert llamadas == [True] * 6
+    assert manager.current_ip is None
+
+
+# --- rotate_warp_ip -----------------------------------------------------
+
+
+def test_rotate_warp_ip_returns_true_only_with_a_different_address(clock):
+    manager = build()
+    manager.current_ip = "1.1.1.1"
+    manager.warp_call = FakeWarp(
+        {
+            "registration show": ok("Missing"),
+            "registration new": ok(),
+        }
+    )
+
+    def fake_warp_up():
+        manager.current_ip = "2.2.2.2"
+        return True
+
+    manager.warp_up = fake_warp_up
+
+    okv, mensaje = manager.rotate_warp_ip()
+
+    assert okv is True
+    assert mensaje == "IP rotacionado para 2.2.2.2"
+    assert manager.warp_call.called("disconnect")
+    assert manager.warp_call.called("registration", "delete")
+    assert manager.warp_call.called("registration", "new")
+
+
+def test_rotate_warp_ip_reads_the_old_address_from_the_proxy(clock):
+    manager = build()
+    manager.proxy_url = "http://127.0.0.1:40000"
+    manager.warp_call = FakeWarp({"registration show": ok("Missing")})
+    manager.get_current_ip = lambda use_proxy=True: "1.1.1.1"
+
+    def fake_warp_up():
+        manager.current_ip = "2.2.2.2"
+        return True
+
+    manager.warp_up = fake_warp_up
+
+    okv, mensaje = manager.rotate_warp_ip()
+
+    assert okv is True
+    assert mensaje == "IP rotacionado para 2.2.2.2"
+
+
+def test_rotate_warp_ip_refuses_an_unchanged_address(clock):
+    manager = build()
+    manager.current_ip = "1.1.1.1"
+    manager.warp_call = FakeWarp({"registration show": ok("Missing")})
+    manager.warp_up = lambda: True
+
+    okv, mensaje = manager.rotate_warp_ip()
+
+    assert okv is False
+    assert mensaje == "IP não mudou após 1 tentativas (mantido: 1.1.1.1)"
+
+
+def test_rotate_warp_ip_retries_an_unchanged_address_when_allowed(clock):
+    manager = build()
+    manager.current_ip = "1.1.1.1"
+    manager.warp_call = FakeWarp({"registration show": ok("Missing")})
+    ips = iter(["1.1.1.1", "2.2.2.2"])
+
+    def fake_warp_up():
+        manager.current_ip = next(ips)
+        return True
+
+    manager.warp_up = fake_warp_up
+
+    okv, mensaje = manager.rotate_warp_ip(max_attempts=2)
+
+    assert okv is True
+    assert mensaje == "IP rotacionado para 2.2.2.2"
+    assert manager.warp_call.calls.count(["registration", "new"]) == 2
+
+
+def test_rotate_warp_ip_fails_when_the_registration_never_comes_back(clock):
+    manager = build()
+    manager.current_ip = "1.1.1.1"
+    manager.warp_call = FakeWarp(
+        {
+            "registration show": ok("Missing"),
+            "registration new": [fail("busy"), fail("busy")],
+        }
+    )
+    manager.warp_up = lambda: True
+
+    okv, mensaje = manager.rotate_warp_ip()
+
+    assert okv is False
+    assert mensaje == "Falha ao obter novo IP após 1 tentativas"
+    # Un reintento extra de "registration new" por intento.
+    assert manager.warp_call.calls.count(["registration", "new"]) == 2
+
+
+def test_rotate_warp_ip_fails_when_the_proxy_does_not_come_back(clock):
+    manager = build()
+    manager.current_ip = "1.1.1.1"
+    manager.warp_call = FakeWarp({"registration show": ok("Missing")})
+    manager.warp_up = lambda: False
+
+    okv, mensaje = manager.rotate_warp_ip()
+
+    assert okv is False
+    assert mensaje == "Falha ao obter novo IP após 1 tentativas"
+
+
+def test_rotate_warp_ip_survives_an_exception(clock):
+    manager = build()
+    manager.current_ip = "1.1.1.1"
+
+    def boom(args, timeout=10):
+        raise RuntimeError("cli caiu")
+
+    manager.warp_call = boom
+
+    okv, mensaje = manager.rotate_warp_ip()
+
+    assert okv is False
+    assert mensaje == "Falha ao obter novo IP após 1 tentativas"
+
+
+def test_rotate_warp_ip_restarts_the_opencode_service(clock):
+    class FakeOpencode:
+        def __init__(self, supports=True, restart=True):
+            self.supports = supports
+            self.restart_result = restart
+            self.restarted = []
+
+        def supports_service(self):
+            return self.supports
+
+        def restart_service(self, proxy_url=None):
+            self.restarted.append(proxy_url)
+            return self.restart_result
+
+    opening = FakeOpencode()
+    manager = build(opencode=opening)
+    manager.current_ip = "1.1.1.1"
+    manager.warp_call = FakeWarp({"registration show": ok("Missing")})
+
+    def fake_warp_up():
+        manager.current_ip = "2.2.2.2"
+        return True
+
+    manager.warp_up = fake_warp_up
+
+    okv, _ = manager.rotate_warp_ip()
+
+    assert okv is True
+    assert opening.restarted == [manager.proxy_url]
+
+
+def test_rotate_warp_ip_succeeds_even_if_the_service_restart_fails(clock):
+    class FakeOpencode:
+        def supports_service(self):
+            return True
+
+        def restart_service(self, proxy_url=None):
+            return False
+
+    manager = build(opencode=FakeOpencode())
+    manager.current_ip = "1.1.1.1"
+    manager.warp_call = FakeWarp({"registration show": ok("Missing")})
+
+    def fake_warp_up():
+        manager.current_ip = "2.2.2.2"
+        return True
+
+    manager.warp_up = fake_warp_up
+
+    okv, mensaje = manager.rotate_warp_ip()
+
+    assert okv is True
+    assert mensaje == "IP rotacionado para 2.2.2.2"
+
+
+def test_rotate_warp_ip_does_not_restart_a_service_less_opencode(clock):
+    class FakeOpencode:
+        def __init__(self):
+            self.restarted = False
+
+        def supports_service(self):
+            return False
+
+        def restart_service(self, proxy_url=None):
+            self.restarted = True
+            return True
+
+    opening = FakeOpencode()
+    manager = build(opencode=opening)
+    manager.current_ip = "1.1.1.1"
+    manager.warp_call = FakeWarp({"registration show": ok("Missing")})
+
+    def fake_warp_up():
+        manager.current_ip = "2.2.2.2"
+        return True
+
+    manager.warp_up = fake_warp_up
+
+    assert manager.rotate_warp_ip()[0] is True
+    assert opening.restarted is False
+
+
+# --- connect_direct / connect -------------------------------------------
+
+
+def test_connect_direct_asks_the_trace_without_the_proxy():
+    manager = build()
+    manager.proxy_url = "http://127.0.0.1:40000"
+    llamadas = []
+
+    def fake_get_current_ip(use_proxy=True):
+        llamadas.append(use_proxy)
+        return "9.9.9.9"
+
+    manager.get_current_ip = fake_get_current_ip
+
+    okv, mensaje = manager.connect_direct()
+
+    assert okv is True
+    assert mensaje == "Conexão direta ativa"
+    assert llamadas == [False]
+    assert manager.current_method == "Direct"
+    assert manager.proxy_url is None
+    assert manager.current_ip == "9.9.9.9"
+
+
+@pytest.mark.parametrize("method", ["warp", "WARP", "Warp"])
+def test_connect_dispatches_warp_regardless_of_the_case(method):
+    manager = build()
+    manager.connect_warp = lambda: (True, "warp")
+
+    assert manager.connect(method) == (True, "warp")
+
+
+@pytest.mark.parametrize("method", ["direct", "DIRECT", "Direct"])
+def test_connect_dispatches_direct_regardless_of_the_case(method):
+    manager = build()
+    manager.connect_direct = lambda: (True, "direct")
+
+    assert manager.connect(method) == (True, "direct")
+
