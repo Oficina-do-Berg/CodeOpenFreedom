@@ -14,6 +14,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+import core.opencode as opencode_module
 from core.opencode import OpenCodeManager
 
 
@@ -653,3 +654,633 @@ def test_run_cli_without_the_binary_reports_127(monkeypatch):
 
     assert resultado.returncode == 127
     assert "não encontrado" in resultado.stderr
+
+
+# --- descubrimiento del binario ------------------------------------------
+
+
+def test_find_real_binary_prefers_the_local_install_on_posix(monkeypatch, tmp_path):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(opencode_module.os, "access", lambda path, mode: True)
+    binario = tmp_path / ".opencode" / "bin" / "opencode"
+    binario.parent.mkdir(parents=True)
+    binario.write_text("", encoding="utf-8")
+
+    assert build()._find_real_binary() == str(binario)
+
+
+def test_find_real_binary_without_any_install_on_posix(monkeypatch, tmp_path):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(opencode_module.os, "access", lambda path, mode: True)
+
+    assert build()._find_real_binary() is None
+
+
+def test_find_real_binary_checks_the_windows_candidates(monkeypatch, tmp_path):
+    monkeypatch.setattr(opencode_module.os, "name", "nt")
+    appdata = tmp_path / "appdata"
+    for variable in ("LOCALAPPDATA", "ProgramFiles"):
+        monkeypatch.setenv(variable, str(tmp_path / variable.lower()))
+    monkeypatch.setenv("APPDATA", str(appdata))
+    exe = appdata / "npm" / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("", encoding="utf-8")
+
+    assert build()._find_real_binary() == str(exe)
+
+
+def test_find_real_binary_skips_a_candidate_that_cannot_be_inspected(monkeypatch, tmp_path):
+    monkeypatch.setattr(opencode_module.os, "name", "nt")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    appdata = tmp_path / "appdata"
+    for variable in ("LOCALAPPDATA", "ProgramFiles"):
+        monkeypatch.setenv(variable, str(tmp_path / variable.lower()))
+    monkeypatch.setenv("APPDATA", str(appdata))
+    original = Path.is_file
+
+    def roto(self):
+        if str(self).startswith(str(appdata)):
+            raise OSError("sin permiso")
+        return original(self)
+
+    monkeypatch.setattr(Path, "is_file", roto)
+
+    assert build()._find_real_binary() is None
+
+
+def test_find_opencode_returns_the_cached_path():
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+
+    assert manager.find_opencode() == "/opt/opencode"
+
+
+def test_find_opencode_uses_the_real_binary(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "_find_real_binary", lambda: "/real/opencode")
+
+    assert manager.find_opencode() == "/real/opencode"
+    assert manager.opencode_path == "/real/opencode"
+
+
+def test_find_opencode_ignores_the_launcher_shim(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "_find_real_binary", lambda: None)
+    monkeypatch.setattr(
+        opencode_module.shutil, "which",
+        lambda name: r"C:\Users\Admin\opencode-infinite\bin\opencode.cmd",
+    )
+
+    assert manager.find_opencode() is None
+    assert manager.opencode_path is None
+
+
+def test_find_opencode_accepts_a_binary_from_the_path(monkeypatch, tmp_path):
+    manager = build()
+    binario = tmp_path / "opencode"
+    binario.write_text("", encoding="utf-8")
+    monkeypatch.setattr(manager, "_find_real_binary", lambda: None)
+    monkeypatch.setattr(opencode_module.shutil, "which", lambda name: str(binario))
+
+    assert manager.find_opencode() == str(binario)
+
+
+def test_find_opencode_resolves_the_exe_next_to_the_npm_cmd(monkeypatch, tmp_path):
+    manager = build()
+    bin_dir = tmp_path / "node_modules" / "@opencode" / "cli" / "bin"
+    bin_dir.mkdir(parents=True)
+    exe = bin_dir / "opencode.exe"
+    exe.write_text("", encoding="utf-8")
+    cmd = tmp_path / "opencode.cmd"
+    cmd.write_text("", encoding="utf-8")
+    monkeypatch.setattr(manager, "_find_real_binary", lambda: None)
+    monkeypatch.setattr(opencode_module.shutil, "which", lambda name: str(cmd))
+
+    assert manager.find_opencode() == str(exe)
+
+
+def test_find_opencode_reports_nothing_when_the_path_is_stale(monkeypatch, tmp_path):
+    manager = build()
+    monkeypatch.setattr(manager, "_find_real_binary", lambda: None)
+    monkeypatch.setattr(opencode_module.shutil, "which", lambda name: str(tmp_path / "nada"))
+
+    assert manager.find_opencode() is None
+
+
+def test_cmdline_parts_of_a_process_with_broken_info_is_empty():
+    class InfoRota:
+        @property
+        def info(self):
+            raise RuntimeError("sin info")
+
+    assert OpenCodeManager._cmdline_parts(InfoRota()) == []
+
+
+def test_cmdline_joins_the_parts():
+    proc = FakeProc(info={"cmdline": ["opencode.exe", "run", "--auto"]})
+
+    assert OpenCodeManager._cmdline(proc) == "opencode.exe run --auto"
+
+
+def test_same_dir_is_false_when_the_cwd_is_missing(tmp_path):
+    # os.path.abspath(None) lanza TypeError; el monitor no debe romperse.
+    assert OpenCodeManager._same_dir(FakeProc(cwd=None), str(tmp_path)) is False
+
+
+# --- búsqueda de procesos -------------------------------------------------
+
+
+class FakePsProcess:
+    """Proceso de psutil con lo mínimo que usa el manager."""
+
+    def __init__(self, pid=10, name="opencode.exe", cmdline=("opencode",),
+                 cwd=None, create_time=100.0, status="running", children=()):
+        self.info = {"pid": pid, "name": name, "cmdline": list(cmdline)}
+        self.pid = pid
+        self._cwd = cwd
+        self._create_time = create_time
+        self._status = status
+        self._children = list(children)
+        self.terminated = False
+        self.killed = False
+
+    def cwd(self):
+        return self._cwd
+
+    def create_time(self):
+        return self._create_time
+
+    def status(self):
+        return self._status
+
+    def is_running(self):
+        return True
+
+    def children(self, recursive=True):
+        return self._children
+
+    def terminate(self):
+        self.terminated = True
+
+    def kill(self):
+        self.killed = True
+
+
+class ExplodingInfo:
+    """Proceso cuyo ``info`` no se puede leer."""
+
+    @property
+    def info(self):
+        raise psutil.AccessDenied(pid=1)
+
+
+@pytest.fixture
+def process_list(monkeypatch):
+    def install(procesos):
+        monkeypatch.setattr(
+            opencode_module.psutil, "process_iter", lambda attrs: iter(procesos)
+        )
+        return procesos
+
+    return install
+
+
+def test_find_running_pid_returns_the_cached_process_when_it_is_alive(monkeypatch):
+    manager = build()
+    manager.pid = 42
+    manager._pid_create_time = 100.0
+    proc = FakePsProcess(pid=42, create_time=100.5)
+    monkeypatch.setattr(opencode_module.psutil, "Process", lambda pid: proc)
+    monkeypatch.setattr(opencode_module.psutil, "process_iter", lambda attrs: iter([]))
+
+    assert manager.find_running_pid() == 42
+
+
+def test_find_running_pid_forgets_a_cached_process_with_another_create_time(monkeypatch):
+    manager = build()
+    manager.pid = 42
+    manager.process = object()
+    manager._pid_create_time = 100.0
+    proc = FakePsProcess(pid=42, create_time=500.0)
+    monkeypatch.setattr(opencode_module.psutil, "Process", lambda pid: proc)
+    monkeypatch.setattr(opencode_module.psutil, "process_iter", lambda attrs: iter([]))
+
+    assert manager.find_running_pid() is None
+    assert manager.pid is None
+    assert manager.process is None
+    assert manager._pid_create_time is None
+
+
+def test_find_running_pid_forgets_a_zombie(monkeypatch):
+    manager = build()
+    manager.pid = 42
+    proc = FakePsProcess(pid=42, status=psutil.STATUS_ZOMBIE)
+    monkeypatch.setattr(opencode_module.psutil, "Process", lambda pid: proc)
+    monkeypatch.setattr(opencode_module.psutil, "process_iter", lambda attrs: iter([]))
+
+    assert manager.find_running_pid() is None
+    assert manager.pid is None
+
+
+def test_find_running_pid_forgets_a_process_that_no_longer_exists(monkeypatch):
+    manager = build()
+    manager.pid = 42
+
+    def muerto(pid):
+        raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(opencode_module.psutil, "Process", muerto)
+    monkeypatch.setattr(opencode_module.psutil, "process_iter", lambda attrs: iter([]))
+
+    assert manager.find_running_pid() is None
+    assert manager.pid is None
+
+
+def test_find_running_pid_skips_interpreters_and_helpers(process_list):
+    process_list([FakePsProcess(name="python.exe", cmdline=["python", "opencode"])])
+
+    assert build().find_running_pid() is None
+
+
+def test_find_running_pid_finds_a_plain_tui(process_list):
+    process_list([FakePsProcess(pid=7, name="opencode.exe", cmdline=["opencode.exe"])])
+
+    assert build().find_running_pid() == 7
+
+
+def test_find_running_pid_ignores_a_cli_subcommand(process_list):
+    process_list(
+        [FakePsProcess(pid=7, name="opencode.exe", cmdline=["opencode.exe", "serve", "--service"])]
+    )
+
+    assert build().find_running_pid() is None
+
+
+def test_find_running_pid_finds_the_node_tui(process_list):
+    process_list(
+        [
+            FakePsProcess(
+                pid=8,
+                name="node.exe",
+                cmdline=["node", "/x/node_modules/@opencode/cli/bin/opencode.js"],
+            )
+        ]
+    )
+
+    assert build().find_running_pid() == 8
+
+
+def test_find_running_pid_ignores_another_node_script(process_list):
+    process_list([FakePsProcess(pid=8, name="node.exe", cmdline=["node", "server.js"])])
+
+    assert build().find_running_pid() is None
+
+
+def test_find_running_pid_respects_the_working_folder(process_list, tmp_path):
+    process_list([FakePsProcess(pid=7, cmdline=["opencode.exe"], cwd=str(tmp_path / "otro"))])
+
+    assert build().find_running_pid(only_dir=str(tmp_path)) is None
+
+
+def test_find_running_pid_accepts_a_tui_in_the_working_folder(process_list, tmp_path):
+    process_list([FakePsProcess(pid=7, cmdline=["opencode.exe"], cwd=str(tmp_path))])
+
+    assert build().find_running_pid(only_dir=str(tmp_path)) == 7
+
+
+def test_find_running_pid_survives_a_process_that_cannot_be_read(process_list):
+    process_list([ExplodingInfo()])
+
+    assert build().find_running_pid() is None
+
+
+def test_find_running_pid_survives_the_whole_enumeration_failing(monkeypatch):
+    def roto(attrs):
+        raise RuntimeError("psutil roto")
+
+    monkeypatch.setattr(opencode_module.psutil, "process_iter", roto)
+
+    assert build().find_running_pid() is None
+
+
+def test_find_service_pid_ignores_other_binaries(process_list):
+    process_list([FakePsProcess(name="python.exe", cmdline=["python", "serve", "--service"])])
+
+    assert build().find_service_pid() is None
+
+
+def test_find_service_pid_finds_the_background_service(process_list):
+    process_list(
+        [FakePsProcess(pid=5, name="opencode.exe", cmdline=["opencode.exe", "serve", "--service"])]
+    )
+
+    assert build().find_service_pid() == 5
+
+
+def test_find_service_pid_ignores_the_standalone_session_server(process_list):
+    process_list(
+        [FakePsProcess(pid=5, name="opencode.exe", cmdline=["opencode.exe", "run", "--standalone"])]
+    )
+
+    assert build().find_service_pid() is None
+
+
+def test_find_service_pid_survives_an_unreadable_process(process_list):
+    process_list([ExplodingInfo()])
+
+    assert build().find_service_pid() is None
+
+
+def test_find_service_pid_survives_the_whole_enumeration_failing(monkeypatch):
+    monkeypatch.setattr(
+        opencode_module.psutil, "process_iter",
+        lambda attrs: (_ for _ in ()).throw(RuntimeError("psutil roto")),
+    )
+
+    assert build().find_service_pid() is None
+
+
+def test_is_running_uses_the_working_dir_by_default():
+    manager = build()
+    manager.working_dir = "/proyecto"
+    vistos = []
+
+    def fake_find(only_dir=None):
+        vistos.append(only_dir)
+        return 1
+
+    manager.find_running_pid = fake_find
+
+    assert manager.is_running() is True
+    assert vistos == ["/proyecto"]
+    assert manager.is_running(only_dir="/otro") is True
+    assert vistos[-1] == "/otro"
+
+
+def test_is_service_running_reads_find_service_pid():
+    manager = build()
+    manager.find_service_pid = lambda: 3
+
+    assert manager.is_service_running() is True
+
+    manager.find_service_pid = lambda: None
+
+    assert manager.is_service_running() is False
+
+
+# --- árbol de procesos y parada -------------------------------------------
+
+
+def test_kill_tree_terminates_the_children_and_the_parent(monkeypatch):
+    hijo = FakePsProcess(pid=2)
+    padre = FakePsProcess(pid=1, children=[hijo])
+    monkeypatch.setattr(opencode_module.psutil, "Process", lambda pid: padre)
+    monkeypatch.setattr(
+        opencode_module.psutil, "wait_procs",
+        lambda procs, timeout: (procs, []),
+    )
+
+    assert build()._kill_tree(1) is True
+    assert hijo.terminated is True
+    assert padre.terminated is True
+
+
+def test_kill_tree_kills_whatever_survives_the_grace_period(monkeypatch):
+    padre = FakePsProcess(pid=1)
+    monkeypatch.setattr(opencode_module.psutil, "Process", lambda pid: padre)
+    monkeypatch.setattr(
+        opencode_module.psutil, "wait_procs",
+        lambda procs, timeout: ([], [padre]),
+    )
+
+    assert build()._kill_tree(1) is True
+    assert padre.terminated is True
+    assert padre.killed is True
+
+
+def test_kill_tree_of_a_process_that_no_longer_exists_is_false(monkeypatch):
+    def muerto(pid):
+        raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(opencode_module.psutil, "Process", muerto)
+
+    assert build()._kill_tree(1) is False
+
+
+def test_kill_tree_ignores_processes_that_die_while_being_stopped(monkeypatch):
+    hijo = FakePsProcess(pid=2)
+    padre = FakePsProcess(pid=1, children=[hijo])
+    monkeypatch.setattr(opencode_module.psutil, "Process", lambda pid: padre)
+
+    def denegado():
+        raise psutil.AccessDenied(pid=2)
+
+    monkeypatch.setattr(hijo, "terminate", denegado)
+    monkeypatch.setattr(padre, "terminate", denegado)
+    monkeypatch.setattr(padre, "kill", denegado)
+    monkeypatch.setattr(
+        opencode_module.psutil, "wait_procs",
+        lambda procs, timeout: ([], [padre]),
+    )
+
+    assert build()._kill_tree(1) is True
+
+
+class FakeSubprocess:
+    """Popen falso para el cierre del TUI."""
+
+    def __init__(self, pid=99, poll_result=None, terminate_error=None, wait_error=None):
+        self.pid = pid
+        self._poll = poll_result
+        self._terminate_error = terminate_error
+        self._wait_error = wait_error
+        self.terminated = False
+        self.killed = False
+        self.waited = False
+
+    def poll(self):
+        return self._poll
+
+    def terminate(self):
+        self.terminated = True
+        if self._terminate_error:
+            raise self._terminate_error
+
+    def wait(self, timeout=None):
+        self.waited = True
+        if self._wait_error:
+            raise self._wait_error
+
+    def kill(self):
+        self.killed = True
+
+
+def stop_manager(monkeypatch, target, pid=None, working_dir=None, process=None):
+    manager = build()
+    manager.pid = pid
+    manager.working_dir = working_dir
+    manager.process = process
+    manager.find_running_pid = lambda only_dir=None: target
+    asesinados = []
+    manager._kill_tree = lambda objetivo: asesinados.append(objetivo) or True
+    monkeypatch.setattr(opencode_module.psutil, "pid_exists", lambda pid: False)
+    return manager, asesinados
+
+
+def test_stop_without_a_known_tui_does_nothing(monkeypatch):
+    manager, asesinados = stop_manager(monkeypatch, target=None)
+
+    assert manager.stop() is False
+    assert asesinados == []
+
+
+def test_stop_kills_the_pid_of_this_launcher(monkeypatch):
+    manager, asesinados = stop_manager(monkeypatch, target=42, pid=42)
+
+    assert manager.stop() is True
+    assert asesinados == [42]
+    assert manager.pid is None
+    assert manager.process is None
+    assert manager._pid_create_time is None
+
+
+def test_stop_falls_back_to_a_tui_in_the_same_folder(monkeypatch):
+    manager, asesinados = stop_manager(monkeypatch, target=7, working_dir="/proyecto")
+
+    assert manager.stop() is True
+    assert asesinados == [7]
+
+
+def test_stop_with_force_all_accepts_any_tui(monkeypatch):
+    manager, asesinados = stop_manager(monkeypatch, target=8)
+
+    assert manager.stop(force_all=True) is True
+    assert asesinados == [8]
+
+
+def test_stop_closes_the_console_started_on_linux(monkeypatch):
+    proceso = FakeSubprocess(pid=99)
+    manager, asesinados = stop_manager(
+        monkeypatch, target=7, working_dir="/proyecto", process=proceso
+    )
+
+    assert manager.stop() is True
+    assert asesinados == [7]
+    assert proceso.terminated is True
+    assert proceso.waited is True
+
+
+def test_stop_kills_the_console_when_terminate_fails(monkeypatch):
+    proceso = FakeSubprocess(pid=99, terminate_error=OSError("sin consola"))
+    manager, _ = stop_manager(monkeypatch, target=7, working_dir="/proyecto", process=proceso)
+
+    assert manager.stop() is True
+    assert proceso.killed is True
+
+
+def test_stop_kills_the_console_when_wait_times_out(monkeypatch):
+    proceso = FakeSubprocess(pid=99, wait_error=subprocess.TimeoutExpired("x", 3))
+    manager, _ = stop_manager(monkeypatch, target=7, working_dir="/proyecto", process=proceso)
+
+    assert manager.stop() is True
+    assert proceso.killed is True
+
+
+def test_stop_keeps_waiting_until_the_process_disappears(monkeypatch):
+    manager, asesinados = stop_manager(monkeypatch, target=42, pid=42)
+    intentos = iter([True, False])
+    monkeypatch.setattr(opencode_module.psutil, "pid_exists", lambda pid: next(intentos))
+    dormidas = []
+    monkeypatch.setattr(opencode_module.time, "sleep", dormidas.append)
+
+    assert manager.stop() is True
+    assert len(dormidas) == 1
+
+
+# --- servicio de background ----------------------------------------------
+
+
+def test_stop_service_is_a_noop_without_a_service(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "find_service_pid", lambda: None)
+    monkeypatch.setattr(manager, "supports_service", lambda: pytest.fail("no debe preguntar"))
+
+    assert manager.stop_service() is True
+
+
+def test_stop_service_uses_the_cli_when_it_exists(monkeypatch):
+    manager = build()
+    pids = iter([9, None])
+    monkeypatch.setattr(manager, "find_service_pid", lambda: next(pids))
+    monkeypatch.setattr(manager, "supports_service", lambda: True)
+    llamadas = []
+    monkeypatch.setattr(
+        manager, "_run_cli",
+        lambda args, **kwargs: llamadas.append(args) or cli_result(),
+    )
+    monkeypatch.setattr(opencode_module.time, "sleep", lambda seconds: None)
+
+    assert manager.stop_service() is True
+    assert llamadas == [["service", "stop"]]
+
+
+def test_stop_service_kills_the_service_that_refuses_to_stop(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "find_service_pid", lambda: 9)
+    monkeypatch.setattr(manager, "supports_service", lambda: False)
+    monkeypatch.setattr(opencode_module.time, "sleep", lambda seconds: None)
+    asesinados = []
+    manager._kill_tree = lambda pid: asesinados.append(pid) or True
+
+    assert manager.stop_service() is True
+    assert asesinados == [9]
+
+
+def test_restart_service_needs_a_service_subcommand(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_service", lambda: False)
+    monkeypatch.setattr(manager, "_run_cli", lambda args, **kwargs: pytest.fail("no debe correr"))
+
+    assert manager.restart_service() is False
+
+
+def test_restart_service_passes_the_proxy_to_the_cli(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_service", lambda: True)
+    llamadas = []
+
+    def fake_run(args, proxy_url=None, timeout=None):
+        llamadas.append((args, proxy_url, timeout))
+        return cli_result()
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run)
+
+    assert manager.restart_service(proxy_url="http://127.0.0.1:40000") is True
+    assert llamadas == [
+        (["service", "restart"], "http://127.0.0.1:40000", 20)
+    ]
+
+
+def test_restart_service_reports_a_failed_restart(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_service", lambda: True)
+    monkeypatch.setattr(
+        manager, "_run_cli",
+        lambda args, **kwargs: cli_result(stderr="boom", returncode=1),
+    )
+
+    assert manager.restart_service() is False
+
+
+def test_restart_service_reads_the_stdout_when_stderr_is_empty(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_service", lambda: True)
+    monkeypatch.setattr(
+        manager, "_run_cli",
+        lambda args, **kwargs: cli_result(stdout="aviso", returncode=1),
+    )
+
+    assert manager.restart_service() is False
+
