@@ -6,12 +6,15 @@ suplentes a través de ``cli.Config`` y compañía. Lo que se ejercita es la ló
 del menú: etiquetas, navegación, confirmaciones y las ramas del reset profundo.
 """
 
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import cli
+import core
+from utils import keyboard
 
 
 class FakeConfig:
@@ -699,6 +702,27 @@ def test_deep_reset_restarts_the_service_when_it_is_supported(app):
     assert ("restart_service", "http://127.0.0.1:40000") in app.opencode.calls
 
 
+def test_deep_reset_stops_a_running_tui_before_rotating(app):
+    app.opencode.running = True
+    app.keys.queued.append(b"s")
+
+    app.cli.deep_reset()
+
+    assert "stop" in app.opencode.calls
+    assert app.rotator.calls == [True]
+
+
+def test_deep_reset_uses_the_local_snapshot_wording_off_windows(app, monkeypatch, capsys):
+    escritorio = Path(app.opencode._desktop_dir())
+    app.opencode._desktop_dir = lambda: escritorio
+    monkeypatch.setattr(cli.os, "name", "posix")
+    app.keys.queued.append(b"n")
+
+    app.cli.deep_reset()
+
+    assert "Remover snapshots locais de autenticação" in capsys.readouterr().out
+
+
 def test_deep_reset_reports_when_opencode_cannot_be_reopened(app, capsys):
     app.opencode.start_ok = False
     app.keys.queued.append(b"s")
@@ -738,6 +762,17 @@ def test_help_changes_its_warp_note_per_platform(app, capsys, monkeypatch):
     monkeypatch.setattr(cli.os, "name", "posix")
     app.cli.show_help()
     assert "comando warp-cli precisam estar instalados" in capsys.readouterr().out
+
+
+def test_the_english_help_also_changes_its_warp_note(app, capsys, monkeypatch):
+    app.cli.lang = "en"
+    monkeypatch.setattr(cli.os, "name", "posix")
+
+    app.cli.show_help()
+
+    salida = capsys.readouterr().out
+    assert "MANDATORY" not in salida
+    assert "warp-cli must be installed and running" in salida
 
 
 # --- draw_screen ----------------------------------------------------------
@@ -870,3 +905,120 @@ def test_exit_does_nothing_when_everything_is_already_stopped(app):
 
     assert "stop_flow" not in app.orchestrator.calls
     assert "stop" not in app.opencode.calls
+
+
+# --- importación y arranque del script ------------------------------------
+
+
+CLI_FILE = Path(cli.__file__).resolve()
+
+
+def test_the_colors_are_enabled_on_a_windows_terminal(monkeypatch):
+    import io
+    import runpy
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(cli.os, "name", "nt")
+    monkeypatch.setenv("WT_SESSION", "1")
+    monkeypatch.setattr(sys, "stdout", SimpleNamespace(buffer=io.BytesIO()))
+
+    espacio = runpy.run_path(str(CLI_FILE), run_name="cli_windows_ansi")
+
+    assert espacio["USE_ANSI"]
+    assert espacio["RED"] == "\033[91m"
+    assert espacio["RESET"] == "\033[0m"
+
+
+def test_the_colors_are_enabled_on_a_posix_tty(monkeypatch):
+    import io
+    import runpy
+    import sys
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+        def reconfigure(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(cli.os, "name", "posix")
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(sys, "stdout", Tty())
+
+    espacio = runpy.run_path(str(CLI_FILE), run_name="cli_posix_ansi")
+
+    assert espacio["USE_ANSI"] is True
+    assert espacio["RED"] == "\033[91m"
+
+
+def install_core_fakes(monkeypatch):
+    piezas = {
+        "Config": FakeConfig,
+        "OpenCodeManager": FakeOpenCode,
+        "ConnectionManager": FakeConnection,
+        "IPRotator": FakeRotator,
+        "LogMonitor": FakeMonitor,
+        "Orchestrator": FakeOrchestrator,
+    }
+    for nombre, falso in piezas.items():
+        monkeypatch.setattr(core, nombre, falso)
+
+
+def run_cli_entrypoint(monkeypatch, argv, home):
+    import io
+    import runpy
+    import sys
+
+    salida = io.BytesIO()
+    monkeypatch.setattr(
+        sys, "stdout", SimpleNamespace(buffer=salida, isatty=lambda: False)
+    )
+    monkeypatch.setattr(sys, "argv", ["cli.py", *argv])
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+
+    runpy.run_path(str(CLI_FILE), run_name="__main__")
+    sys.stdout.flush()
+
+    return salida.getvalue().decode("utf-8")
+
+
+def test_the_entrypoint_runs_the_doctor(monkeypatch, tmp_path):
+    install_core_fakes(monkeypatch)
+
+    texto = run_cli_entrypoint(monkeypatch, ["pt", "--doctor"], tmp_path)
+
+    assert "DIAGNOSTICO" in texto
+    assert "Idioma        : pt" in texto
+
+
+def test_the_entrypoint_says_goodbye_on_ctrl_c(monkeypatch, tmp_path):
+    install_core_fakes(monkeypatch)
+
+    def interrumpir(blocking=False):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(keyboard, "raw_terminal", nullcontext)
+    monkeypatch.setattr(keyboard, "key_available", lambda timeout=0: True)
+    monkeypatch.setattr(keyboard, "read_key", interrumpir)
+
+    texto = run_cli_entrypoint(monkeypatch, ["pt"], tmp_path)
+
+    assert "Encerrando..." in texto
+
+
+def test_the_entrypoint_falls_back_to_portuguese_without_a_language_file(monkeypatch, tmp_path):
+    install_core_fakes(monkeypatch)
+    original = Path.read_text
+
+    def read_text(path, *args, **kwargs):
+        if path.name == ".language":
+            raise OSError("sin archivo")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    texto = run_cli_entrypoint(monkeypatch, ["--doctor"], tmp_path)
+
+    assert "Idioma        : pt" in texto
