@@ -1284,3 +1284,589 @@ def test_restart_service_reads_the_stdout_when_stderr_is_empty(monkeypatch):
 
     assert manager.restart_service() is False
 
+
+# --- ejecución del CLI ----------------------------------------------------
+
+
+class FakeCliProc:
+    """Popen falso: reproduce las respuestas de ``communicate``."""
+
+    def __init__(self, results, returncode=0, pid=321):
+        self.pid = pid
+        self.returncode = returncode
+        self._results = list(results)
+        self.terminated = False
+        self.killed = False
+
+    def communicate(self, timeout=None):
+        value = self._results.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+
+
+def test_run_cli_builds_the_command_and_the_environment(monkeypatch):
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+    capturado = {}
+
+    def fake_popen(cmd, **kwargs):
+        capturado["cmd"] = cmd
+        capturado["kwargs"] = kwargs
+        return FakeCliProc([("salida", "aviso")], returncode=0)
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+
+    resultado = manager._run_cli(
+        ["models"], proxy_url="http://127.0.0.1:40000", cwd="/proyecto", timeout=30
+    )
+
+    assert resultado.returncode == 0
+    assert resultado.stdout == "salida"
+    assert resultado.stderr == "aviso"
+    assert capturado["cmd"] == ["/opt/opencode", "models"]
+    assert capturado["kwargs"]["cwd"] == "/proyecto"
+    assert capturado["kwargs"]["env"]["HTTP_PROXY"] == "http://127.0.0.1:40000"
+    assert capturado["kwargs"]["stdin"] == subprocess.DEVNULL
+    assert capturado["kwargs"]["encoding"] == "utf-8"
+    assert capturado["kwargs"]["creationflags"] == opencode_module._CREATE_NO_WINDOW
+
+
+def test_run_cli_uses_the_working_dir_when_no_cwd_is_given(monkeypatch):
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+    manager.working_dir = "/proyecto"
+    capturado = {}
+
+    def fake_popen(cmd, **kwargs):
+        capturado.update(kwargs)
+        return FakeCliProc([("", "")])
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+
+    manager._run_cli(["models"])
+
+    assert capturado["cwd"] == "/proyecto"
+
+
+def test_run_cli_finds_the_binary_when_it_is_not_cached(monkeypatch):
+    manager = build()
+    capturado = {}
+
+    def fake_find():
+        manager.opencode_path = "/encontrado"
+
+    monkeypatch.setattr(manager, "find_opencode", fake_find)
+
+    def fake_popen(cmd, **kwargs):
+        capturado["cmd"] = cmd
+        return FakeCliProc([("", "")])
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+
+    manager._run_cli(["models"])
+
+    assert capturado["cmd"][0] == "/encontrado"
+
+
+def test_run_cli_delegates_to_the_idle_reader(monkeypatch):
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+    visto = {}
+
+    def fake_popen(cmd, **kwargs):
+        return FakeCliProc([("", "")])
+
+    def fake_idle(proc, cmd, timeout, idle_timeout):
+        visto.update(proc=proc, cmd=cmd, timeout=timeout, idle_timeout=idle_timeout)
+        return "resultado-idle"
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(manager, "_communicate_with_idle", fake_idle)
+
+    resultado = manager._run_cli(["run"], timeout=10, idle_timeout=5)
+
+    assert resultado == "resultado-idle"
+    assert visto["timeout"] == 10
+    assert visto["idle_timeout"] == 5
+
+
+def test_run_cli_on_timeout_kills_the_tree_and_reports_124(monkeypatch):
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+    proc = FakeCliProc(
+        [subprocess.TimeoutExpired("opencode", 5), ("parcial", "")],
+        returncode=None,
+    )
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    asesinados = []
+    manager._kill_tree = lambda pid: asesinados.append(pid) or True
+
+    resultado = manager._run_cli(["run"], timeout=5)
+
+    assert resultado.returncode == 124
+    assert resultado.stdout == "parcial"
+    assert resultado.stderr == "\n[timeout]"
+    assert asesinados == [proc.pid]
+
+
+def test_run_cli_on_timeout_survives_a_second_timeout(monkeypatch):
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+    proc = FakeCliProc(
+        [subprocess.TimeoutExpired("x", 5), subprocess.TimeoutExpired("x", 5)],
+        returncode=None,
+    )
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    manager._kill_tree = lambda pid: True
+
+    resultado = manager._run_cli(["run"], timeout=5)
+
+    assert resultado.returncode == 124
+    assert resultado.stdout == ""
+    assert resultado.stderr == "\n[timeout]"
+
+
+def test_run_cli_reports_a_missing_binary_from_popen(monkeypatch):
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+
+    def fake_popen(cmd, **kwargs):
+        raise FileNotFoundError(cmd)
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+
+    resultado = manager._run_cli(["models"])
+
+    assert resultado.returncode == 127
+    assert "não encontrado" in resultado.stderr
+
+
+def test_run_cli_turns_an_unexpected_error_into_1(monkeypatch):
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+    proc = FakeCliProc([RuntimeError("boom")], returncode=None)
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    asesinados = []
+    manager._kill_tree = lambda pid: asesinados.append(pid) or True
+
+    resultado = manager._run_cli(["models"])
+
+    assert resultado.returncode == 1
+    assert resultado.stderr == "boom"
+    assert asesinados == [proc.pid]
+
+
+def test_run_cli_does_not_kill_a_process_that_already_exited(monkeypatch):
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+    proc = FakeCliProc([RuntimeError("boom")], returncode=0)
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    manager._kill_tree = lambda pid: pytest.fail("no debe matar")
+
+    assert manager._run_cli(["models"]).returncode == 1
+
+
+# --- lectura con inactividad ----------------------------------------------
+
+
+class FakePipe:
+    """Tubo de lectura: entrega líneas, luego un error opcional y al final ''."""
+
+    def __init__(self, lines=(), error=None, close_error=None):
+        self._lines = list(lines)
+        self._error = error
+        self._close_error = close_error
+        self.closed = False
+
+    def readline(self):
+        if self._lines:
+            return self._lines.pop(0)
+        if self._error:
+            error = self._error
+            self._error = None
+            raise error
+        return ""
+
+    def close(self):
+        self.closed = True
+        if self._close_error:
+            raise self._close_error
+
+
+class IdleProc:
+    """Proceso falso para el lector con inactividad."""
+
+    def __init__(self, returncode=None, stdout=None, stderr=None, poll_sequence=None):
+        self.pid = 55
+        self.returncode = returncode
+        self.stdout = stdout or FakePipe()
+        self.stderr = stderr or FakePipe()
+        self._polls = list(poll_sequence) if poll_sequence else None
+
+    def poll(self):
+        if self._polls:
+            return self._polls.pop(0)
+        return self.returncode
+
+
+class FakeClock:
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    fake = FakeClock()
+    monkeypatch.setattr(opencode_module.time, "time", fake.time)
+    monkeypatch.setattr(opencode_module.time, "sleep", fake.sleep)
+    return fake
+
+
+def test_communicate_with_idle_collects_both_streams(clock):
+    manager = build()
+    proc = IdleProc(
+        returncode=0,
+        stdout=FakePipe(["uno\n", "dos\n"]),
+        stderr=FakePipe(["aviso\n"]),
+    )
+
+    resultado = manager._communicate_with_idle(proc, ["opencode"], timeout=10, idle_timeout=5)
+
+    assert resultado.returncode == 0
+    assert resultado.stdout == "uno\ndos\n"
+    assert resultado.stderr == "aviso\n"
+
+
+def test_communicate_with_idle_stops_at_the_total_timeout(clock):
+    manager = build()
+    proc = IdleProc(returncode=None, poll_sequence=[None] * 20)
+    asesinados = []
+    manager._kill_tree = lambda pid: asesinados.append(pid) or True
+
+    resultado = manager._communicate_with_idle(proc, ["opencode"], timeout=1, idle_timeout=100)
+
+    assert resultado.returncode == 124
+    assert resultado.stderr.endswith("\n[timeout]")
+    assert asesinados == [proc.pid]
+
+
+def test_communicate_with_idle_stops_when_the_output_goes_silent(clock):
+    manager = build()
+    proc = IdleProc(returncode=None, poll_sequence=[None] * 20)
+    manager._kill_tree = lambda pid: True
+
+    resultado = manager._communicate_with_idle(proc, ["opencode"], timeout=100, idle_timeout=1)
+
+    assert resultado.returncode == 124
+
+
+def test_communicate_with_idle_survives_broken_pipes(clock):
+    manager = build()
+    proc = IdleProc(
+        returncode=0,
+        stdout=FakePipe(error=ValueError("cerrado"), close_error=OSError("sin tubo")),
+        stderr=FakePipe(error=OSError("roto")),
+    )
+
+    resultado = manager._communicate_with_idle(proc, ["opencode"], timeout=10, idle_timeout=5)
+
+    assert resultado.returncode == 0
+    assert resultado.stdout == ""
+
+
+# --- start ----------------------------------------------------------------
+
+
+@pytest.fixture
+def start_env(monkeypatch, tmp_path):
+    """Prepara un manager listo para abrir el TUI sin tocar nada real."""
+    manager = build()
+    manager.opencode_path = "/opt/opencode"
+    manager.is_running = lambda only_dir=None: False
+    monkeypatch.setattr(opencode_module.time, "sleep", lambda seconds: None)
+    return manager
+
+
+def test_start_refuses_when_the_tui_is_already_running_in_the_folder(start_env):
+    start_env.is_running = lambda only_dir=None: True
+    start_env.working_dir = "/proyecto"
+
+    assert start_env.start() is False
+
+
+def test_start_reports_when_the_binary_is_missing(start_env, monkeypatch):
+    start_env.opencode_path = None
+    monkeypatch.setattr(start_env, "find_opencode", lambda: None)
+
+    assert start_env.start() is False
+
+
+def test_start_opens_a_windows_console_with_the_standalone_flag(start_env, monkeypatch, tmp_path):
+    monkeypatch.setattr(opencode_module.os, "name", "nt")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: True)
+    capturado = {}
+
+    def fake_popen(cmd, **kwargs):
+        capturado["cmd"] = cmd
+        capturado["kwargs"] = kwargs
+        return FakeCliProc([("", "")], returncode=None, pid=77)
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        opencode_module.psutil, "Process",
+        lambda pid: type("P", (), {"create_time": lambda self: 123.0})(),
+    )
+
+    assert start_env.start(folder=str(tmp_path), proxy_url="http://127.0.0.1:1") is True
+
+    assert capturado["cmd"] == ["/opt/opencode", "--standalone"]
+    assert capturado["kwargs"]["creationflags"] == opencode_module._CREATE_NEW_CONSOLE
+    assert capturado["kwargs"]["env"]["HTTP_PROXY"] == "http://127.0.0.1:1"
+    assert start_env.working_dir == str(tmp_path)
+    assert start_env.pid == 77
+    assert start_env._pid_create_time == 123.0
+
+
+def test_start_continues_the_last_session_without_standalone(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "nt")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    capturado = {}
+
+    def fake_popen(cmd, **kwargs):
+        capturado["cmd"] = cmd
+        return FakeCliProc([("", "")], returncode=None, pid=78)
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        opencode_module.psutil, "Process",
+        lambda pid: type("P", (), {"create_time": lambda self: 1.0})(),
+    )
+
+    assert start_env.start(continue_session=True) is True
+    assert capturado["cmd"] == ["/opt/opencode", "--continue"]
+
+
+def test_start_pins_a_session_by_id(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "nt")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    capturado = {}
+
+    def fake_popen(cmd, **kwargs):
+        capturado["cmd"] = cmd
+        return FakeCliProc([("", "")], returncode=None, pid=79)
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        opencode_module.psutil, "Process",
+        lambda pid: type("P", (), {"create_time": lambda self: 1.0})(),
+    )
+
+    assert start_env.start(session_id="ses_123") is True
+    assert capturado["cmd"] == ["/opt/opencode", "--session", "ses_123"]
+
+
+def test_start_without_a_terminal_on_linux_reports_it(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    monkeypatch.setattr(start_env, "_terminal_command", lambda command: None)
+
+    assert start_env.start() is False
+
+
+def test_start_finds_the_pid_of_the_new_terminal_on_linux(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    monkeypatch.setattr(start_env, "_terminal_command", lambda command: ["konsole", *command])
+    capturado = {}
+
+    def fake_popen(cmd, **kwargs):
+        capturado["cmd"] = cmd
+        return FakeCliProc([("", "")], returncode=None, pid=123)
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(start_env, "find_running_pid", lambda only_dir=None: 456)
+    monkeypatch.setattr(
+        opencode_module.psutil, "Process",
+        lambda pid: type("P", (), {"create_time": lambda self: 9.0})(),
+    )
+
+    assert start_env.start() is True
+    assert capturado["cmd"] == ["konsole", "/opt/opencode"]
+    assert start_env.pid == 456
+    assert start_env._pid_create_time == 9.0
+
+
+def test_start_retries_without_pinning_the_conversation(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    monkeypatch.setattr(start_env, "_terminal_command", lambda command: ["xterm", *command])
+    proc = FakeCliProc([("", "")], returncode=1, pid=123)
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    start_env.find_running_pid = lambda only_dir=None: None
+    original = OpenCodeManager.start
+    reintentos = []
+
+    def fake_start(self, folder=None, proxy_url=None, continue_session=False,
+                   session_id=None, _allow_standalone=True):
+        reintentos.append((folder, proxy_url, continue_session, session_id, _allow_standalone))
+        return True
+
+    monkeypatch.setattr(OpenCodeManager, "start", fake_start)
+
+    assert original(start_env, continue_session=True) is True
+    assert reintentos == [(None, None, False, None, True)]
+
+
+def test_start_retries_without_standalone(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: True)
+    monkeypatch.setattr(start_env, "_terminal_command", lambda command: ["xterm", *command])
+    proc = FakeCliProc([("", "")], returncode=1, pid=123)
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    start_env.find_running_pid = lambda only_dir=None: None
+    original = OpenCodeManager.start
+    reintentos = []
+
+    def fake_start(self, folder=None, proxy_url=None, continue_session=False,
+                   session_id=None, _allow_standalone=True):
+        reintentos.append(_allow_standalone)
+        return True
+
+    monkeypatch.setattr(OpenCodeManager, "start", fake_start)
+
+    assert original(start_env) is True
+    assert reintentos == [False]
+
+
+def test_start_gives_up_when_the_tui_closes_at_once(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    monkeypatch.setattr(start_env, "_terminal_command", lambda command: ["xterm", *command])
+    proc = FakeCliProc([("", "")], returncode=1, pid=123)
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    start_env.find_running_pid = lambda only_dir=None: None
+
+    assert start_env.start() is False
+    assert start_env.pid is None
+    assert start_env.process is None
+
+
+def test_start_closes_the_console_of_a_tui_that_closes_at_once(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    monkeypatch.setattr(start_env, "_terminal_command", lambda command: ["xterm", *command])
+    proc = FakeCliProc([("", "")], returncode=None, pid=123)
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    start_env.find_running_pid = lambda only_dir=None: None
+
+    assert start_env.start() is False
+    assert proc.terminated is True
+
+
+def test_start_reports_an_exception_from_popen(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "nt")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+
+    def fake_popen(cmd, **kwargs):
+        raise OSError("sin consola")
+
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", fake_popen)
+
+    assert start_env.start() is False
+    assert start_env.pid is None
+    assert start_env.process is None
+
+
+# --- terminal y escritorio ------------------------------------------------
+
+
+def test_terminal_command_uses_the_first_installed_emulator(monkeypatch, tmp_path):
+    manager = build()
+    manager.working_dir = str(tmp_path)
+    monkeypatch.setattr(
+        opencode_module.shutil, "which",
+        lambda name: "/usr/bin/kitty" if name == "kitty" else None,
+    )
+
+    assert manager._terminal_command(["opencode"]) == [
+        "/usr/bin/kitty", "--directory", str(tmp_path), "opencode",
+    ]
+
+
+def test_terminal_command_without_an_emulator_is_none(monkeypatch):
+    monkeypatch.setattr(opencode_module.shutil, "which", lambda name: None)
+
+    assert build()._terminal_command(["opencode"]) is None
+
+
+def desktop_env(monkeypatch, tmp_path, stdout="/home/u/Escritorio", returncode=0):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.setattr(opencode_module.shutil, "which", lambda name: "/usr/bin/xdg-user-dir")
+    monkeypatch.setattr(
+        opencode_module.subprocess, "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], returncode, stdout, ""),
+    )
+
+
+def test_desktop_dir_uses_xdg_user_dir(monkeypatch, tmp_path):
+    desktop_env(monkeypatch, tmp_path, stdout="/home/u/Escritorio")
+
+    assert str(OpenCodeManager._desktop_dir()) == "/home/u/Escritorio"
+
+
+def test_desktop_dir_falls_back_when_xdg_fails(monkeypatch, tmp_path):
+    desktop_env(monkeypatch, tmp_path, stdout="/home/u/Escritorio", returncode=1)
+    (tmp_path / "home" / "Desktop").mkdir(parents=True)
+
+    assert OpenCodeManager._desktop_dir() == tmp_path / "home" / "Desktop"
+
+
+def test_desktop_dir_ignores_a_relative_answer(monkeypatch, tmp_path):
+    desktop_env(monkeypatch, tmp_path, stdout="Escritorio")
+
+    assert OpenCodeManager._desktop_dir() == tmp_path / "home"
+
+
+def test_desktop_dir_survives_a_broken_xdg_user_dir(monkeypatch, tmp_path):
+    desktop_env(monkeypatch, tmp_path)
+
+    def roto(*args, **kwargs):
+        raise subprocess.TimeoutExpired("xdg-user-dir", 3)
+
+    monkeypatch.setattr(opencode_module.subprocess, "run", roto)
+
+    assert OpenCodeManager._desktop_dir() == tmp_path / "home"
+
+
+def test_desktop_dir_without_xdg_user_dir_uses_desktop_or_home(monkeypatch, tmp_path):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.setattr(opencode_module.shutil, "which", lambda name: None)
+
+    assert OpenCodeManager._desktop_dir() == tmp_path / "home"
+
+    (tmp_path / "home" / "Desktop").mkdir(parents=True)
+
+    assert OpenCodeManager._desktop_dir() == tmp_path / "home" / "Desktop"
+
+
