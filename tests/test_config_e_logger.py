@@ -132,6 +132,15 @@ def test_reset_restores_and_saves_the_defaults(config_home):
     assert json.loads(config_home.read_text(encoding="utf-8")) == Config.DEFAULT_CONFIG
 
 
+def test_a_config_that_cannot_be_written_is_reported(config_home, tmp_path, capsys):
+    config = Config()
+    config.config_file = tmp_path
+
+    config.save()
+
+    assert "Erro ao salvar config" in capsys.readouterr().out
+
+
 def test_get_logger_does_not_duplicate_file_handlers(log_dir):
     first = logger_module.get_logger("test-alpha")
     logger_module.get_logger("test-alpha")
@@ -195,3 +204,45 @@ def test_prune_tolerates_a_missing_directory(log_dir):
     logger_module._prune_old_logs()
 
     assert not log_dir.exists()
+
+
+def test_prune_skips_a_log_that_cannot_be_deleted(log_dir):
+    log_dir.mkdir(parents=True)
+    viejo = log_dir / "20200101.log"
+    viejo.mkdir()
+    cutoff = time.time() - (logger_module.LOG_KEEP_DAYS + 1) * 86400
+    os.utime(viejo, (cutoff, cutoff))
+
+    logger_module._prune_old_logs()
+
+    assert viejo.is_dir()
+
+
+def test_prune_survives_a_directory_that_cannot_be_listed(log_dir, monkeypatch):
+    class SinAcceso:
+        def glob(self, pattern):
+            raise OSError("sin permiso")
+
+    monkeypatch.setattr(logger_module, "LOG_DIR", SinAcceso())
+
+    logger_module._prune_old_logs()
+
+
+def test_a_console_that_cannot_be_reconfigured_does_not_break_the_logger(log_dir, monkeypatch):
+    class Sordo:
+        def reconfigure(self, **kwargs):
+            raise RuntimeError("sin consola")
+
+        def write(self, text):
+            pass
+
+        def flush(self):
+            pass
+
+    sordo = Sordo()
+    monkeypatch.setattr(logger_module.sys, "stdout", sordo)
+
+    file_handler, console_handler = logger_module._build_handlers()
+
+    assert console_handler.stream is sordo
+    assert file_handler.stream is not None
