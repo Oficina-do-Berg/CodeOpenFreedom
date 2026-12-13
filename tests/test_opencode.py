@@ -1870,3 +1870,344 @@ def test_desktop_dir_without_xdg_user_dir_uses_desktop_or_home(monkeypatch, tmp_
     assert OpenCodeManager._desktop_dir() == tmp_path / "home" / "Desktop"
 
 
+# --- probe ----------------------------------------------------------------
+
+
+class ScriptedRunCli:
+    """Reemplaza _run_cli y devuelve resultados en orden."""
+
+    def __init__(self, *resultados):
+        self.calls = []
+        self.resultados = list(resultados)
+
+    def __call__(self, args, **kwargs):
+        self.calls.append((list(args), kwargs))
+        if len(self.resultados) > 1:
+            return self.resultados.pop(0)
+        return self.resultados[0]
+
+
+def test_probe_can_be_disabled(monkeypatch):
+    manager = build(probe_enabled=False)
+    monkeypatch.setattr(manager, "_run_cli", lambda args, **kwargs: pytest.fail("no debe correr"))
+
+    assert manager.probe("http://p") == ("ok", "probe desativado")
+
+
+def test_probe_builds_the_real_call(monkeypatch):
+    manager = build(probe_model="p/m", probe_timeout=30)
+    monkeypatch.setattr(manager, "supports_archived", lambda: True)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: True)
+    run = ScriptedRunCli(cli_result(stdout="pong"))
+    monkeypatch.setattr(manager, "_run_cli", run)
+
+    assert manager.probe("http://p", cwd="/proyecto") == ("ok", "")
+
+    args, kwargs = run.calls[0]
+    assert args == [
+        "run", "--format", "json", "--title", "ocinfinite-probe", "--auto",
+        "--archived", "--model", "p/m", "--standalone",
+        "Reply with exactly the word: pong",
+    ]
+    assert kwargs["proxy_url"] == "http://p"
+    assert kwargs["cwd"] == "/proyecto"
+    assert kwargs["timeout"] == 30
+
+
+def test_probe_without_optional_flags(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    run = ScriptedRunCli(cli_result(stdout="pong"))
+    monkeypatch.setattr(manager, "_run_cli", run)
+
+    assert manager.probe("http://p", model="x/y") == ("ok", "")
+
+    args = run.calls[0][0]
+    assert "--archived" not in args
+    assert "--standalone" not in args
+    assert args[-3:] == ["--model", "x/y", "Reply with exactly the word: pong"]
+
+
+def test_probe_deletes_its_session(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    run = ScriptedRunCli(
+        cli_result(stdout='{"type":"text","text":"pong"}\nses_abc\npong'),
+        cli_result(),
+    )
+    monkeypatch.setattr(manager, "_run_cli", run)
+
+    assert manager.probe("http://p") == ("ok", "")
+    assert run.calls[1][0] == ["session", "delete", "ses_abc"]
+
+
+def test_probe_deletes_its_session_with_standalone_first(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: True)
+    run = ScriptedRunCli(cli_result(stdout="ses_xyz pong"), cli_result())
+    monkeypatch.setattr(manager, "_run_cli", run)
+
+    assert manager.probe("http://p")[0] == "ok"
+    assert run.calls[1][0] == ["--standalone", "session", "delete", "ses_xyz"]
+
+
+def test_probe_keeps_its_session_when_debug_is_on(monkeypatch):
+    manager = build(debug_keep_probe_sessions=True)
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    run = ScriptedRunCli(cli_result(stdout="ses_abc pong"))
+    monkeypatch.setattr(manager, "_run_cli", run)
+
+    manager.probe("http://p")
+
+    assert len(run.calls) == 1
+
+
+def test_probe_marks_a_limit_event_as_burned(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    salida = json.dumps(
+        {"type": "error", "error": {"type": "FreeUsageLimitError", "message": "cuota agotada"}}
+    )
+    monkeypatch.setattr(
+        manager, "_run_cli", ScriptedRunCli(cli_result(stdout=salida, returncode=1))
+    )
+
+    assert manager.probe("http://p") == ("burned", "cuota agotada")
+
+
+def test_probe_uses_the_stdout_when_the_limit_has_no_message(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    salida = json.dumps({"type": "error", "error": {"type": "FreeUsageLimitError"}})
+    monkeypatch.setattr(
+        manager, "_run_cli", ScriptedRunCli(cli_result(stdout=salida, returncode=1))
+    )
+
+    estado, detalle = manager.probe("http://p")
+
+    assert estado == "burned"
+    assert "FreeUsageLimitError" in detalle
+
+
+def test_probe_without_pong_is_broken(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(
+        manager, "_run_cli", ScriptedRunCli(cli_result(stdout="respuesta cualquiera"))
+    )
+
+    estado, detalle = manager.probe("http://p")
+
+    assert estado == "broken"
+    assert "pong" in detalle
+
+
+def test_probe_timeout_is_reported(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(manager, "_run_cli", ScriptedRunCli(cli_result(returncode=124)))
+
+    assert manager.probe("http://p") == ("timeout", "o probe não respondeu a tempo")
+
+
+def test_probe_marks_a_quota_error_in_stderr_as_burned(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(
+        manager,
+        "_run_cli",
+        ScriptedRunCli(cli_result(stderr="free usage limit reached", returncode=1)),
+    )
+
+    assert manager.probe("http://p") == ("burned", "free usage limit reached")
+
+
+def test_probe_reports_any_other_failure_as_broken(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_archived", lambda: False)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(
+        manager, "_run_cli", ScriptedRunCli(cli_result(stderr="boom", returncode=1))
+    )
+
+    estado, detalle = manager.probe("http://p")
+
+    assert estado == "broken"
+    assert "boom" in detalle
+
+
+# --- resume ---------------------------------------------------------------
+
+
+def test_resume_can_be_disabled(monkeypatch):
+    manager = build(auto_continue=False)
+    monkeypatch.setattr(manager, "_run_cli", lambda args, **kwargs: pytest.fail("no debe correr"))
+
+    assert manager.resume("http://p") == ("ok", "auto_continue desativado")
+
+
+def test_resume_builds_the_real_call(monkeypatch):
+    manager = build(resume_auto=True, resume_timeout=42, resume_idle=7)
+    monkeypatch.setattr(manager, "supports_standalone", lambda: True)
+    run = ScriptedRunCli(cli_result())
+    monkeypatch.setattr(manager, "_run_cli", run)
+
+    assert manager.resume("http://p", cwd="/proyecto", model="p/m", session_id="ses_1") == ("ok", "")
+
+    args, kwargs = run.calls[0]
+    assert args == ["run", "--auto", "--standalone", "-m", "p/m", "-s", "ses_1", "continue"]
+    assert kwargs["proxy_url"] == "http://p"
+    assert kwargs["cwd"] == "/proyecto"
+    assert kwargs["timeout"] == 42
+    assert kwargs["idle_timeout"] == 7
+
+
+def test_resume_continues_the_last_session_without_idle(monkeypatch):
+    manager = build(resume_auto=False, resume_idle=0, resume_msg="seguí")
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    run = ScriptedRunCli(cli_result())
+    monkeypatch.setattr(manager, "_run_cli", run)
+
+    assert manager.resume("http://p") == ("ok", "")
+
+    args, kwargs = run.calls[0]
+    assert args == ["run", "-c", "seguí"]
+    assert kwargs["idle_timeout"] is None
+
+
+def test_resume_reports_a_limit_event(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    salida = json.dumps(
+        {"type": "error", "error": {"type": "FreeUsageLimitError", "message": "sin cuota"}}
+    )
+    monkeypatch.setattr(
+        manager, "_run_cli", ScriptedRunCli(cli_result(stdout=salida, returncode=1))
+    )
+
+    estado, detalle = manager.resume("http://p")
+
+    assert estado == "limit"
+    assert "sin cuota" in detalle
+
+
+def test_resume_reports_auth_from_the_event(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    salida = json.dumps(
+        {"type": "error", "error": {"type": "AuthError", "message": "not logged in"}}
+    )
+    monkeypatch.setattr(
+        manager, "_run_cli", ScriptedRunCli(cli_result(stdout=salida, returncode=1))
+    )
+
+    estado, detalle = manager.resume("http://p")
+
+    assert estado == "auth"
+    assert "not logged in" in detalle
+
+
+def test_resume_of_a_finished_turn_is_ok(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(manager, "_run_cli", ScriptedRunCli(cli_result()))
+
+    assert manager.resume("http://p") == ("ok", "")
+
+
+def test_resume_timeout_is_reported(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(manager, "_run_cli", ScriptedRunCli(cli_result(returncode=124)))
+
+    assert manager.resume("http://p") == ("timeout", "a retomada não respondeu a tempo")
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "free usage limit reached",
+        "out of usage",
+        "insufficient credits",
+        "payment required",
+        "ip is blocked",
+        "403 from region",
+    ],
+)
+def test_resume_reads_a_quota_limit_from_stderr(monkeypatch, stderr):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(manager, "_run_cli", ScriptedRunCli(cli_result(stderr=stderr, returncode=1)))
+
+    assert manager.resume("http://p")[0] == "limit"
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        "no session found",
+        "session not found",
+        "no such session",
+        "session does not exist",
+        "unknown session",
+        "nothing to continue",
+    ],
+)
+def test_resume_without_a_session(monkeypatch, stderr):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(manager, "_run_cli", ScriptedRunCli(cli_result(stderr=stderr, returncode=1)))
+
+    assert manager.resume("http://p")[0] == "no_session"
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    ["unauthorized", "not logged in", "authentication failed", "please login", "sign in first"],
+)
+def test_resume_without_credentials(monkeypatch, stderr):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(manager, "_run_cli", ScriptedRunCli(cli_result(stderr=stderr, returncode=1)))
+
+    assert manager.resume("http://p")[0] == "auth"
+
+
+def test_resume_reads_the_session_error_from_stdout(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(
+        manager,
+        "_run_cli",
+        ScriptedRunCli(cli_result(stdout="no session found", stderr="", returncode=1)),
+    )
+
+    estado, detalle = manager.resume("http://p")
+
+    assert estado == "no_session"
+    assert "no session found" in detalle
+
+
+def test_resume_reports_any_other_error(monkeypatch):
+    manager = build()
+    monkeypatch.setattr(manager, "supports_standalone", lambda: False)
+    monkeypatch.setattr(
+        manager, "_run_cli", ScriptedRunCli(cli_result(stdout="raro", stderr="boom", returncode=1))
+    )
+
+    estado, detalle = manager.resume("http://p")
+
+    assert estado == "error"
+    assert "boom" in detalle
+
+
+
