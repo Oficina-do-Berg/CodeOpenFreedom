@@ -252,6 +252,16 @@ def test_every_url_failing_returns_none(monkeypatch):
     assert build().get_current_ip() is None
 
 
+def test_a_trace_without_the_ip_field_is_an_error(monkeypatch):
+    monkeypatch.setattr(
+        connection_module.requests,
+        "get",
+        lambda url, proxies=None, timeout=None: FakeResponse("warp=on\n"),
+    )
+
+    assert build().get_current_ip(use_proxy=False) is None
+
+
 # --- warp_call / check_warp_installed ------------------------------------
 
 
@@ -334,6 +344,14 @@ def test_disconnect_without_warp_only_clears_the_state():
     assert manager.proxy_url is None
 
 
+def test_disconnect_with_warp_delegates_to_the_warp_path():
+    manager = build()
+    manager.current_method = "WARP"
+    manager.disconnect_warp = lambda: (True, "warp desconectado")
+
+    assert manager.disconnect() == (True, "warp desconectado")
+
+
 def test_status_marks_connected_only_when_a_method_is_set():
     manager = build()
 
@@ -404,6 +422,21 @@ def test_connect_warp_reports_an_exception_instead_of_raising():
 
     assert okv is False
     assert mensaje == "daemon morto"
+
+
+def test_warp_up_warns_when_the_initial_connect_reports_an_error(clock):
+    manager = build()
+    manager.warp_call = FakeWarp(
+        {
+            "connect": fail("daemon lento"),
+            "status": ok("Status update: Connected\n"),
+        }
+    )
+    manager.get_current_ip = lambda use_proxy=True: "4.4.4.4"
+
+    assert manager.warp_up() is True
+    assert manager.current_ip == "4.4.4.4"
+    assert manager.current_method == "WARP"
 
 
 def test_disconnect_warp_clears_the_state_on_success():
