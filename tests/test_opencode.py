@@ -1091,11 +1091,13 @@ def test_kill_tree_ignores_processes_that_die_while_being_stopped(monkeypatch):
 class FakeSubprocess:
     """Popen falso para el cierre del TUI."""
 
-    def __init__(self, pid=99, poll_result=None, terminate_error=None, wait_error=None):
+    def __init__(self, pid=99, poll_result=None, terminate_error=None,
+                 wait_error=None, kill_error=None):
         self.pid = pid
         self._poll = poll_result
         self._terminate_error = terminate_error
         self._wait_error = wait_error
+        self._kill_error = kill_error
         self.terminated = False
         self.killed = False
         self.waited = False
@@ -1115,6 +1117,8 @@ class FakeSubprocess:
 
     def kill(self):
         self.killed = True
+        if self._kill_error:
+            raise self._kill_error
 
 
 def stop_manager(monkeypatch, target, pid=None, working_dir=None, process=None):
@@ -1182,6 +1186,18 @@ def test_stop_kills_the_console_when_terminate_fails(monkeypatch):
 
 def test_stop_kills_the_console_when_wait_times_out(monkeypatch):
     proceso = FakeSubprocess(pid=99, wait_error=subprocess.TimeoutExpired("x", 3))
+    manager, _ = stop_manager(monkeypatch, target=7, working_dir="/proyecto", process=proceso)
+
+    assert manager.stop() is True
+    assert proceso.killed is True
+
+
+def test_stop_survives_a_console_that_cannot_be_killed(monkeypatch):
+    proceso = FakeSubprocess(
+        pid=99,
+        terminate_error=OSError("sin consola"),
+        kill_error=OSError("sin permisos"),
+    )
     manager, _ = stop_manager(monkeypatch, target=7, working_dir="/proyecto", process=proceso)
 
     assert manager.stop() is True
@@ -1291,10 +1307,11 @@ def test_restart_service_reads_the_stdout_when_stderr_is_empty(monkeypatch):
 class FakeCliProc:
     """Popen falso: reproduce las respuestas de ``communicate``."""
 
-    def __init__(self, results, returncode=0, pid=321):
+    def __init__(self, results, returncode=0, pid=321, wait_error=None):
         self.pid = pid
         self.returncode = returncode
         self._results = list(results)
+        self._wait_error = wait_error
         self.terminated = False
         self.killed = False
 
@@ -1311,6 +1328,8 @@ class FakeCliProc:
         self.terminated = True
 
     def wait(self, timeout=None):
+        if self._wait_error:
+            raise self._wait_error
         return self.returncode
 
     def kill(self):
@@ -1796,6 +1815,57 @@ def test_start_reports_an_exception_from_popen(start_env, monkeypatch):
     assert start_env.process is None
 
 
+def test_start_ignores_a_failed_create_time_read(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "nt")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    proc = FakeCliProc([("", "")], returncode=None, pid=80)
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+
+    def roto(pid):
+        raise RuntimeError("psutil sin datos")
+
+    monkeypatch.setattr(opencode_module.psutil, "Process", roto)
+
+    assert start_env.start() is True
+    assert start_env.pid == 80
+    assert start_env._pid_create_time is None
+
+
+def test_start_ignores_a_pid_that_vanishes_on_linux(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    monkeypatch.setattr(start_env, "_terminal_command", lambda command: ["xterm", *command])
+    proc = FakeCliProc([("", "")], returncode=None, pid=123)
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    monkeypatch.setattr(start_env, "find_running_pid", lambda only_dir=None: 456)
+
+    def roto(pid):
+        raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(opencode_module.psutil, "Process", roto)
+
+    assert start_env.start() is True
+    assert start_env.pid == 456
+    assert start_env._pid_create_time is None
+
+
+def test_start_kills_the_console_when_waiting_for_it_times_out(start_env, monkeypatch):
+    monkeypatch.setattr(opencode_module.os, "name", "posix")
+    monkeypatch.setattr(start_env, "supports_standalone", lambda: False)
+    monkeypatch.setattr(start_env, "_terminal_command", lambda command: ["xterm", *command])
+    proc = FakeCliProc(
+        [("", "")],
+        returncode=None,
+        pid=123,
+        wait_error=subprocess.TimeoutExpired("x", 3),
+    )
+    monkeypatch.setattr(opencode_module.subprocess, "Popen", lambda cmd, **kwargs: proc)
+    start_env.find_running_pid = lambda only_dir=None: None
+
+    assert start_env.start() is False
+    assert proc.killed is True
+
+
 # --- terminal y escritorio ------------------------------------------------
 
 
@@ -2208,6 +2278,635 @@ def test_resume_reports_any_other_error(monkeypatch):
 
     assert estado == "error"
     assert "boom" in detalle
+
+
+# --- base de datos de sesiones -------------------------------------------
+
+
+def test_connect_db_reports_an_unavailable_database(monkeypatch, tmp_path):
+    manager = build()
+    manager.get_data_folder = lambda: tmp_path
+    (tmp_path / "opencode.db").write_text("x", encoding="utf-8")
+
+    def roto(*args, **kwargs):
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr(opencode_module.sqlite3, "connect", roto)
+
+    assert manager._connect_db() is None
+
+
+def test_latest_session_survives_a_cwd_that_cannot_be_normalised(tmp_path):
+    manager, _ = manager_with_db(
+        tmp_path, [("ses", None, MODELO, str(tmp_path), 0, 1)]
+    )
+
+    # os.path.abspath(123) lanza TypeError: se ignora el filtro de carpeta.
+    assert manager.latest_session(cwd=123)[0] == "ses"
+
+
+def test_latest_session_of_a_database_without_tables_is_empty(tmp_path):
+    carpeta = tmp_path / "opencode"
+    carpeta.mkdir()
+    sqlite3.connect(carpeta / "opencode.db").close()
+    manager = build()
+    manager.get_data_folder = lambda: carpeta
+
+    assert manager.latest_session() == (None, None, None)
+
+
+def test_latest_session_skips_a_row_with_a_broken_directory(tmp_path, monkeypatch):
+    manager, _ = manager_with_db(
+        tmp_path,
+        [
+            ("mala", None, MODELO, "rompe", 0, 900),
+            ("buena", None, MODELO, str(tmp_path), 0, 100),
+        ],
+    )
+    original = opencode_module.os.path.abspath
+
+    def roto(path):
+        if path == "rompe":
+            raise TypeError("raro")
+        return original(path)
+
+    monkeypatch.setattr(opencode_module.os.path, "abspath", roto)
+
+    assert manager.latest_session(cwd=str(tmp_path))[0] == "buena"
+
+
+def test_model_last_used_without_a_database_is_empty(tmp_path):
+    manager = build()
+    manager.get_data_folder = lambda: tmp_path / "no-existe"
+
+    assert manager.model_last_used() == {}
+
+
+def test_model_last_used_of_a_database_without_tables_is_empty(tmp_path):
+    carpeta = tmp_path / "opencode"
+    carpeta.mkdir()
+    sqlite3.connect(carpeta / "opencode.db").close()
+    manager = build()
+    manager.get_data_folder = lambda: carpeta
+
+    assert manager.model_last_used() == {}
+
+
+def test_set_session_model_without_a_database_is_false(tmp_path):
+    manager = build()
+    manager.get_data_folder = lambda: tmp_path / "no-existe"
+
+    assert manager.set_session_model("ses", "p/m") is False
+
+
+def test_set_session_model_reports_an_unavailable_database(monkeypatch, tmp_path):
+    manager = build()
+    manager.get_data_folder = lambda: tmp_path
+    (tmp_path / "opencode.db").write_text("x", encoding="utf-8")
+
+    def roto(*args, **kwargs):
+        raise sqlite3.OperationalError("locked")
+
+    monkeypatch.setattr(opencode_module.sqlite3, "connect", roto)
+
+    assert manager.set_session_model("ses", "p/m") is False
+
+
+def test_set_session_model_survives_a_database_without_tables(tmp_path):
+    carpeta = tmp_path / "opencode"
+    carpeta.mkdir()
+    sqlite3.connect(carpeta / "opencode.db").close()
+    manager = build()
+    manager.get_data_folder = lambda: carpeta
+
+    assert manager.set_session_model("ses", "p/m") is False
+
+
+# --- model.json del TUI ---------------------------------------------------
+
+
+def test_the_tui_state_lives_under_home(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    assert build().get_tui_model_state_path() == (
+        tmp_path / ".local" / "state" / "opencode" / "model.json"
+    )
+
+
+def test_writing_the_tui_state_reports_a_broken_folder(tmp_path):
+    archivo = tmp_path / "archivo"
+    archivo.write_text("", encoding="utf-8")
+    manager = build()
+    manager.get_tui_model_state_path = lambda: archivo / "model.json"
+
+    assert manager._write_tui_model_state({"recent": []}) is False
+
+
+def test_set_tui_model_needs_a_provider_and_a_model():
+    manager = build()
+
+    assert manager.set_tui_model(None) is False
+    assert manager.set_tui_model("") is False
+    assert manager.set_tui_model("modelo-sin-barra") is False
+
+
+def test_set_tui_model_without_a_state_file_is_false(tmp_path):
+    manager = build()
+    manager.get_tui_model_state_path = lambda: tmp_path / "nada.json"
+
+    assert manager.set_tui_model("p/m") is False
+
+
+def test_set_tui_model_moves_the_model_to_the_front_and_keeps_its_variant(tmp_path):
+    estado = tmp_path / "model.json"
+    estado.write_text(
+        json.dumps(
+            {
+                "recent": [
+                    {"providerID": "p", "modelID": "viejo"},
+                    {"providerID": "p", "modelID": "m"},
+                    {"providerID": "otro", "modelID": "x"},
+                ],
+                "variant": {"p/m": "max"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    manager = build()
+    manager.get_tui_model_state_path = lambda: estado
+
+    assert manager.set_tui_model("p/m") is True
+
+    datos = json.loads(estado.read_text(encoding="utf-8"))
+    assert datos["recent"] == [
+        {"providerID": "p", "modelID": "m"},
+        {"providerID": "p", "modelID": "viejo"},
+        {"providerID": "otro", "modelID": "x"},
+    ]
+    assert datos["variant"]["p/m"] == "max"
+
+
+def test_set_tui_model_uses_default_variant_for_a_new_model(tmp_path):
+    estado = tmp_path / "model.json"
+    estado.write_text(json.dumps({"recent": "no-es-lista", "variant": []}), encoding="utf-8")
+    manager = build()
+    manager.get_tui_model_state_path = lambda: estado
+
+    assert manager.set_tui_model("p/nuevo") is True
+
+    datos = json.loads(estado.read_text(encoding="utf-8"))
+    assert datos["recent"] == [{"providerID": "p", "modelID": "nuevo"}]
+    assert datos["variant"] == {"p/nuevo": "default"}
+
+
+def test_free_models_use_standalone_when_available(monkeypatch):
+    manager = build()
+    llamadas = []
+
+    def fake_run(args, **kwargs):
+        llamadas.append(list(args))
+        if args == ["--help"]:
+            return cli_result(stdout="uso: opencode [--standalone]")
+        return cli_result(stdout="opencode/x-free")
+
+    monkeypatch.setattr(manager, "_run_cli", fake_run)
+
+    assert manager.list_free_models() == ["opencode/x-free"]
+    assert llamadas == [["--help"], ["models", "--standalone"]]
+
+
+# --- tokens y respaldos ---------------------------------------------------
+
+
+def test_drop_token_snapshot_removes_the_snapshot_and_the_legacy_file(tmp_path):
+    snapshot = tmp_path / "auth.dpapi"
+    snapshot.write_text("datos", encoding="utf-8")
+    legado = tmp_path / "auth.json"
+    legado.write_text("{}", encoding="utf-8")
+    manager = build()
+    manager.get_token_snapshot_file = lambda: snapshot
+    manager.get_token_snapshot_dir = lambda: tmp_path
+
+    manager.drop_token_snapshot("rotacion")
+
+    assert not snapshot.exists()
+    assert not legado.exists()
+
+
+def test_drop_token_snapshot_ignores_missing_files(tmp_path):
+    manager = build()
+    manager.get_token_snapshot_file = lambda: tmp_path / "no-existe"
+    manager.get_token_snapshot_dir = lambda: tmp_path
+
+    manager.drop_token_snapshot("rotacion")
+
+
+def test_drop_token_snapshot_reports_files_that_cannot_be_removed(tmp_path):
+    snapshot = tmp_path / "auth.dpapi"
+    snapshot.mkdir()
+    legado = tmp_path / "auth.json"
+    legado.mkdir()
+    manager = build()
+    manager.get_token_snapshot_file = lambda: snapshot
+    manager.get_token_snapshot_dir = lambda: tmp_path
+
+    manager.drop_token_snapshot("rotacion")
+
+    assert snapshot.is_dir()
+    assert legado.is_dir()
+
+
+def test_backup_auth_is_false_without_an_auth_file(tmp_path):
+    manager = build()
+    manager.get_auth_file = lambda: tmp_path / "no-existe" / "auth.json"
+
+    assert manager.backup_auth() is False
+
+
+def test_backup_auth_copies_the_file_under_a_timestamp(tmp_path):
+    auth = tmp_path / "auth.json"
+    auth.write_text('{"token": 1}', encoding="utf-8")
+    manager = build()
+    manager.get_auth_file = lambda: auth
+    manager.get_auth_backup_root = lambda: tmp_path / "backups"
+
+    assert manager.backup_auth() is True
+
+    copias = list((tmp_path / "backups").glob("*/auth.json"))
+    assert len(copias) == 1
+    assert copias[0].read_text(encoding="utf-8") == '{"token": 1}'
+
+
+def test_backup_auth_keeps_the_original_when_the_copy_is_incomplete(tmp_path, monkeypatch):
+    auth = tmp_path / "auth.json"
+    auth.write_text('{"token": 1}', encoding="utf-8")
+    manager = build()
+    manager.get_auth_file = lambda: auth
+    manager.get_auth_backup_root = lambda: tmp_path / "backups"
+
+    def copia_corta(origen, destino, *args, **kwargs):
+        destino.write_text("corto", encoding="utf-8")
+
+    monkeypatch.setattr(opencode_module.shutil, "copy2", copia_corta)
+
+    assert manager.backup_auth() is False
+    assert auth.exists()
+
+
+def test_backup_auth_reports_a_broken_backup_folder(tmp_path):
+    auth = tmp_path / "auth.json"
+    auth.write_text("{}", encoding="utf-8")
+    roto = tmp_path / "roto"
+    roto.write_text("", encoding="utf-8")
+    manager = build()
+    manager.get_auth_file = lambda: auth
+    manager.get_auth_backup_root = lambda: roto / "backups"
+
+    assert manager.backup_auth() is False
+
+
+def test_clear_tokens_without_a_legacy_auth_file_only_drops_the_snapshot(tmp_path):
+    manager = build()
+    manager.get_auth_file = lambda: tmp_path / "no-existe" / "auth.json"
+    motivos = []
+    manager.drop_token_snapshot = motivos.append
+
+    assert manager.clear_tokens("rotacion") is False
+    assert motivos == ["rotacion"]
+
+
+def test_clear_tokens_keeps_the_file_when_the_backup_fails(tmp_path):
+    auth = tmp_path / "auth.json"
+    auth.write_text("{}", encoding="utf-8")
+    manager = build()
+    manager.get_auth_file = lambda: auth
+    manager.backup_auth = lambda: False
+
+    assert manager.clear_tokens("rotacion") is False
+    assert auth.exists()
+
+
+def test_clear_tokens_removes_the_file_after_a_verified_backup(tmp_path):
+    auth = tmp_path / "auth.json"
+    auth.write_text("{}", encoding="utf-8")
+    manager = build()
+    manager.get_auth_file = lambda: auth
+    manager.backup_auth = lambda: True
+    motivos = []
+    manager.drop_token_snapshot = motivos.append
+
+    assert manager.clear_tokens("rotacion") is True
+    assert not auth.exists()
+    assert motivos == ["rotacion"]
+
+
+def test_clear_tokens_reports_an_unremovable_file(tmp_path):
+    auth = tmp_path / "auth.json"
+    auth.mkdir()
+    manager = build()
+    manager.get_auth_file = lambda: auth
+    manager.backup_auth = lambda: True
+    manager.drop_token_snapshot = lambda reason: None
+
+    assert manager.clear_tokens("rotacion") is False
+
+
+# --- cache ----------------------------------------------------------------
+
+
+def test_clear_cache_without_a_folder_is_ok(tmp_path):
+    manager = build()
+    manager.get_cache_folder = lambda: tmp_path / "no-existe"
+
+    assert manager.clear_cache("reset") is True
+
+
+def test_clear_cache_removes_files_and_folders(tmp_path):
+    cache = tmp_path / "cache"
+    (cache / "sub").mkdir(parents=True)
+    (cache / "archivo.txt").write_text("x", encoding="utf-8")
+    (cache / "sub" / "otro.txt").write_text("y", encoding="utf-8")
+    manager = build()
+    manager.get_cache_folder = lambda: cache
+
+    assert manager.clear_cache("reset") is True
+    assert not cache.exists()
+
+
+def test_clear_cache_reports_what_is_still_in_use(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    bloqueado = cache / "bloqueado.txt"
+    bloqueado.write_text("x", encoding="utf-8")
+    manager = build()
+    manager.get_cache_folder = lambda: cache
+    original = Path.unlink
+
+    def roto(self, *args, **kwargs):
+        if self.name == "bloqueado.txt":
+            raise PermissionError("en uso")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", roto)
+
+    assert manager.clear_cache("reset") is False
+    assert bloqueado.exists()
+
+
+def test_clear_cache_reports_a_folder_that_cannot_be_removed(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    (cache / "sub").mkdir(parents=True)
+    (cache / "sub" / "archivo.txt").write_text("x", encoding="utf-8")
+    manager = build()
+    manager.get_cache_folder = lambda: cache
+    original = Path.rmdir
+
+    def roto(self, *args, **kwargs):
+        if self.name == "sub":
+            raise PermissionError("en uso")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "rmdir", roto)
+
+    assert manager.clear_cache("reset") is False
+    assert (cache / "sub").exists()
+
+
+def test_clear_cache_reports_an_unexpected_walk_error(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    manager = build()
+    manager.get_cache_folder = lambda: cache
+    monkeypatch.setattr(
+        opencode_module.os, "walk",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("roto")),
+    )
+
+    assert manager.clear_cache("reset") is False
+
+
+# --- deep reset -----------------------------------------------------------
+
+
+def reset_manager(tmp_path, **config):
+    manager = build(**config)
+    manager.is_running = lambda: False
+    manager.is_service_running = lambda: False
+    manager.clear_tokens = lambda reason: True
+    manager.clear_cache = lambda reason: True
+    return manager
+
+
+def test_deep_reset_without_previous_data_only_clears(tmp_path):
+    manager = reset_manager(tmp_path)
+    manager.get_data_folder = lambda: tmp_path / "no-data"
+    manager.get_storage_folder = lambda: tmp_path / "no-data" / "storage"
+    motivos = []
+    manager.clear_tokens = motivos.append
+    manager.clear_cache = motivos.append
+
+    assert manager.deep_reset(archive_root=tmp_path / "archivo") is True
+    assert motivos == ["user action: Deep reset", "user action: Deep reset"]
+
+
+def test_deep_reset_stops_the_tui_and_the_service(tmp_path):
+    manager = reset_manager(tmp_path)
+    paradas = []
+    manager.is_running = lambda: True
+    manager.is_service_running = lambda: True
+    manager.stop = lambda force_all=False: paradas.append(("tui", force_all)) or True
+    manager.stop_service = lambda: paradas.append(("servicio", None)) or True
+    manager.get_data_folder = lambda: tmp_path / "no-data"
+    manager.get_storage_folder = lambda: tmp_path / "no-data" / "storage"
+
+    assert manager.deep_reset(archive_root=tmp_path / "archivo") is True
+    assert paradas == [("tui", True), ("servicio", None)]
+
+
+def test_deep_reset_archives_the_database_and_storage(tmp_path):
+    datos = tmp_path / "data"
+    datos.mkdir()
+    db = datos / "opencode.db"
+    db.write_text("contenido", encoding="utf-8")
+    storage = datos / "storage"
+    storage.mkdir()
+    (storage / "sesion.json").write_text("{}", encoding="utf-8")
+    manager = reset_manager(tmp_path)
+    manager.get_data_folder = lambda: datos
+    manager.get_storage_folder = lambda: storage
+    manager.get_credential_count = lambda: 2
+
+    assert manager.deep_reset(archive_root=tmp_path / "archivo") is True
+
+    archivados = list((tmp_path / "archivo").glob("*"))
+    assert len(archivados) == 1
+    assert (archivados[0] / "opencode.db").read_text(encoding="utf-8") == "contenido"
+    assert (archivados[0] / "storage" / "sesion.json").exists()
+    assert not db.exists()
+    assert not storage.exists()
+
+
+def test_deep_reset_rolls_back_when_the_copy_is_incomplete(tmp_path, monkeypatch):
+    datos = tmp_path / "data"
+    datos.mkdir()
+    db = datos / "opencode.db"
+    db.write_text("contenido", encoding="utf-8")
+    manager = reset_manager(tmp_path)
+    manager.get_data_folder = lambda: datos
+    manager.get_storage_folder = lambda: datos / "no-storage"
+
+    def copia_corta(origen, destino, *args, **kwargs):
+        destino.write_text("corto", encoding="utf-8")
+
+    monkeypatch.setattr(opencode_module.shutil, "copy2", copia_corta)
+
+    assert manager.deep_reset(archive_root=tmp_path / "archivo") is False
+    assert db.exists()
+    assert list((tmp_path / "archivo").glob("*")) == []
+
+
+def test_deep_reset_rolls_back_when_storage_cannot_be_copied(tmp_path, monkeypatch):
+    datos = tmp_path / "data"
+    datos.mkdir()
+    db = datos / "opencode.db"
+    db.write_text("contenido", encoding="utf-8")
+    storage = datos / "storage"
+    storage.mkdir()
+    manager = reset_manager(tmp_path)
+    manager.get_data_folder = lambda: datos
+    manager.get_storage_folder = lambda: storage
+    monkeypatch.setattr(
+        opencode_module.shutil, "copytree",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("lleno")),
+    )
+
+    assert manager.deep_reset(archive_root=tmp_path / "archivo") is False
+    assert db.exists()
+
+
+def test_deep_reset_rolls_back_when_storage_copy_leaves_nothing(tmp_path, monkeypatch):
+    datos = tmp_path / "data"
+    datos.mkdir()
+    db = datos / "opencode.db"
+    db.write_text("contenido", encoding="utf-8")
+    storage = datos / "storage"
+    storage.mkdir()
+    manager = reset_manager(tmp_path)
+    manager.get_data_folder = lambda: datos
+    manager.get_storage_folder = lambda: storage
+    monkeypatch.setattr(opencode_module.shutil, "copytree", lambda *args, **kwargs: None)
+
+    assert manager.deep_reset(archive_root=tmp_path / "archivo") is False
+    assert db.exists()
+    assert list((tmp_path / "archivo").glob("*")) == []
+
+
+def test_deep_reset_reports_a_database_that_cannot_be_removed(tmp_path, monkeypatch):
+    datos = tmp_path / "data"
+    datos.mkdir()
+    db = datos / "opencode.db"
+    db.write_text("contenido", encoding="utf-8")
+    manager = reset_manager(tmp_path)
+    manager.get_data_folder = lambda: datos
+    manager.get_storage_folder = lambda: datos / "no-storage"
+    original = Path.unlink
+
+    def roto(self, *args, **kwargs):
+        raise PermissionError("en uso")
+
+    monkeypatch.setattr(Path, "unlink", roto)
+
+    assert manager.deep_reset(archive_root=tmp_path / "archivo") is True
+    assert db.exists()
+
+
+def test_deep_reset_reports_storage_that_cannot_be_removed(tmp_path, monkeypatch):
+    datos = tmp_path / "data"
+    datos.mkdir()
+    db = datos / "opencode.db"
+    db.write_text("contenido", encoding="utf-8")
+    storage = datos / "storage"
+    storage.mkdir()
+    manager = reset_manager(tmp_path)
+    manager.get_data_folder = lambda: datos
+    manager.get_storage_folder = lambda: storage
+    monkeypatch.setattr(
+        opencode_module.shutil, "rmtree",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("en uso")),
+    )
+
+    assert manager.deep_reset(archive_root=tmp_path / "archivo") is True
+    assert storage.exists()
+
+
+def test_deep_reset_reports_a_broken_archive_root(tmp_path):
+    datos = tmp_path / "data"
+    datos.mkdir()
+    (datos / "opencode.db").write_text("x", encoding="utf-8")
+    manager = reset_manager(tmp_path)
+    manager.get_data_folder = lambda: datos
+    manager.get_storage_folder = lambda: datos / "no-storage"
+    roto = tmp_path / "roto"
+    roto.write_text("", encoding="utf-8")
+
+    assert manager.deep_reset(archive_root=roto) is False
+    assert (datos / "opencode.db").exists()
+
+
+def test_deep_reset_uses_the_desktop_by_default(tmp_path):
+    manager = reset_manager(tmp_path)
+    manager._desktop_dir = lambda: tmp_path / "escritorio"
+    manager.get_data_folder = lambda: tmp_path / "no-data"
+    manager.get_storage_folder = lambda: tmp_path / "no-data" / "storage"
+
+    assert manager.deep_reset() is True
+    assert not (tmp_path / "escritorio").exists()
+
+
+# --- restaurar y listar respaldos ----------------------------------------
+
+
+def test_restore_auth_copies_the_backup(tmp_path):
+    origen = tmp_path / "respaldo" / "auth.json"
+    origen.parent.mkdir()
+    origen.write_text('{"token": 2}', encoding="utf-8")
+    destino = tmp_path / "data" / "auth.json"
+    manager = build()
+    manager.get_auth_file = lambda: destino
+
+    assert manager.restore_auth(str(origen)) is True
+    assert destino.read_text(encoding="utf-8") == '{"token": 2}'
+
+
+def test_restore_auth_reports_a_missing_backup(tmp_path):
+    manager = build()
+    manager.get_auth_file = lambda: tmp_path / "auth.json"
+
+    assert manager.restore_auth(str(tmp_path / "no-existe.json")) is False
+
+
+def test_list_backups_orders_the_newest_first(tmp_path):
+    raiz = tmp_path / "backups"
+    for nombre in ("20240101_000000", "20250101_000000"):
+        carpeta = raiz / nombre
+        carpeta.mkdir(parents=True)
+        (carpeta / "auth.json").write_text("{}", encoding="utf-8")
+    manager = build()
+    manager.get_auth_backup_root = lambda: raiz
+
+    assert [Path(b).parent.name for b in manager.list_backups()] == [
+        "20250101_000000",
+        "20240101_000000",
+    ]
+
+
+def test_list_backups_without_a_folder_is_empty(tmp_path):
+    manager = build()
+    manager.get_auth_backup_root = lambda: tmp_path / "no-existe"
+
+    assert manager.list_backups() == []
+
+
 
 
 
