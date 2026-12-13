@@ -1,3 +1,4 @@
 # CodeOpen - dependências de desenvolvimento (não necessárias para usar a ferramenta)
 pytest>=8.0
 ruff>=0.6
+coverage>=7.0

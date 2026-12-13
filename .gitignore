@@ -57,3 +57,6 @@ demos/
 
 # Testes
 .pytest_cache/
+.cov/
+.coverage
+.coverage.*
