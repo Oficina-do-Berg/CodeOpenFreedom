@@ -208,15 +208,11 @@ class LogMonitor:
                 # pequena espera para o bloco de erro terminar de ser escrito
                 if self._stop_event.wait(settle):
                     return None
-                after = self._read_from(path)
-                if after:
-                    lines = lines + after.splitlines()
+                # O rotate já é conclusivo: basta consumir o que chegou
+                # durante a espera, sem reclassificar.
+                self._read_from(path)
 
-            if any(self.classify_line(line) == 'rotate' for line in lines):
-                return 'rotate'
-            if any(self.classify_line(line) == 'ask' for line in lines):
-                return 'ask'
-            return None
+            return 'rotate'
 
         return 'ask'
 
