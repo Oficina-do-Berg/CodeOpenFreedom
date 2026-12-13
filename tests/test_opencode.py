@@ -51,8 +51,8 @@ def cli_result(stdout="", stderr="", returncode=0):
 @pytest.mark.parametrize(
     "ruta",
     [
-        r"C:\Users\Admin\opencode-infinite\bin\opencode.cmd",
-        "C:/Users/Admin/opencode-infinite/bin/opencode.bat",
+        r"C:\Users\alguien\opencode-infinite\bin\opencode.cmd",
+        "C:/Users/alguien/opencode-infinite/bin/opencode.bat",
     ],
 )
 def test_the_launcher_shim_is_recognised(ruta):
@@ -62,8 +62,8 @@ def test_the_launcher_shim_is_recognised(ruta):
 @pytest.mark.parametrize(
     "ruta",
     [
-        r"C:\Users\Admin\AppData\Roaming\npm\opencode.cmd",
-        r"C:\Users\Admin\opencode-infinite\bin\opencode.exe",
+        r"C:\Users\alguien\AppData\Roaming\npm\opencode.cmd",
+        r"C:\Users\alguien\opencode-infinite\bin\opencode.exe",
         "/usr/local/bin/opencode",
     ],
 )
@@ -730,7 +730,7 @@ def test_find_opencode_ignores_the_launcher_shim(monkeypatch):
     monkeypatch.setattr(manager, "_find_real_binary", lambda: None)
     monkeypatch.setattr(
         opencode_module.shutil, "which",
-        lambda name: r"C:\Users\Admin\opencode-infinite\bin\opencode.cmd",
+        lambda name: r"C:\Users\alguien\opencode-infinite\bin\opencode.cmd",
     )
 
     assert manager.find_opencode() is None
