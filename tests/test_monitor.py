@@ -10,9 +10,12 @@ the monitoring is ignored.
 import os
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import core.monitor as monitor_module
 from core.monitor import LogMonitor
 
 
@@ -214,6 +217,21 @@ def test_the_settle_wait_reads_the_file_again_before_deciding(tmp_path, monkeypa
     assert lecturas == [tmp_path / "x.log"]
 
 
+def test_the_settle_read_keeps_the_rotate_decided_by_the_first_block(tmp_path, monkeypatch):
+    monitor = build(settle_seconds=4)
+    monitor._stop_event = FakeStopEvent()
+    lecturas = []
+
+    def leer(path):
+        lecturas.append(path)
+        return "\n".join([line("mcp connected", level="INFO"), line("usage limit again")])
+
+    monkeypatch.setattr(monitor, "_read_from", leer)
+
+    assert monitor._decide(line("usage limit"), tmp_path / "x.log") == "rotate"
+    assert len(lecturas) == 1
+
+
 def test_without_settle_the_block_is_decided_at_once(tmp_path, monkeypatch):
     monitor = build(settle_seconds=0)
     monitor._stop_event = FakeStopEvent()
@@ -304,6 +322,238 @@ def test_the_latest_log_is_none_when_the_folder_does_not_exist(tmp_path, monkeyp
     monkeypatch.setattr(monitor, "_log_dir", lambda: tmp_path / "no-existe")
 
     assert monitor._get_latest_log() is None
+
+
+def test_the_log_folder_is_the_opencode_one_under_home():
+    assert build()._log_dir() == Path.home() / ".local" / "share" / "opencode" / "log"
+
+
+class BrokenEntry:
+    """Entrada del directorio que no se deja inspeccionar."""
+
+    def __init__(self):
+        self.stat_called = False
+
+    def is_file(self):
+        raise OSError("permiso denegado")
+
+    def stat(self):
+        self.stat_called = True
+        raise OSError("permiso denegado")
+
+
+def test_a_folder_entry_that_cannot_be_read_is_skipped(monkeypatch):
+    roto = BrokenEntry()
+    carpeta = SimpleNamespace(exists=lambda: True, glob=lambda pattern: [roto])
+    monitor = build()
+    monkeypatch.setattr(monitor, "_log_dir", lambda: carpeta)
+
+    assert monitor._get_latest_log() is None
+    assert roto.stat_called is False
+
+
+class BrokenLogPath:
+    """``log_path`` que existe pero no deja leer su tamaño."""
+
+    def exists(self):
+        return True
+
+    def stat(self):
+        raise OSError("permiso denegado")
+
+    def __str__(self):
+        return "x.log"
+
+
+def test_snapshot_sizes_survives_a_log_that_cannot_be_measured(tmp_path):
+    monitor = build()
+    monitor.log_path = BrokenLogPath()
+
+    assert monitor._snapshot_sizes() == {}
+
+
+def test_snapshot_sizes_scans_the_log_folder_and_skips_broken_entries(tmp_path):
+    uno = tmp_path / "a.log"
+    dos = tmp_path / "b.log"
+    uno.write_text("123", encoding="utf-8")
+    dos.write_text("12345", encoding="utf-8")
+    roto = BrokenEntry()
+    carpeta = SimpleNamespace(exists=lambda: True, glob=lambda pattern: [uno, roto, dos])
+    monitor = build()
+    monitor._log_dir = lambda: carpeta
+
+    assert monitor._snapshot_sizes() == {str(uno): 3, str(dos): 5}
+
+
+def test_snapshot_sizes_of_a_missing_log_folder_is_empty(monkeypatch):
+    carpeta = SimpleNamespace(exists=lambda: False, glob=lambda pattern: pytest.fail("no debe listar"))
+    monitor = build()
+    monitor._log_dir = lambda: carpeta
+
+    assert monitor._snapshot_sizes() == {}
+
+
+# --- arranque, parada y loop ---------------------------------------------
+
+
+def test_spawn_without_a_callback_starts_no_thread(monkeypatch):
+    monkeypatch.setattr(
+        monitor_module.threading,
+        "Thread",
+        lambda *args, **kwargs: pytest.fail("no debe arrancar un hilo"),
+    )
+
+    build()._spawn(None)
+
+
+def run_one_iteration(monitor):
+    """Ejecuta el loop una sola vez con un Event que corta al primer wait."""
+    monitor.monitoring = True
+    monitor._stop_event = FakeStopEvent(parar=True)
+    monitor._monitor_loop(monitor._generation)
+
+
+def test_the_loop_waits_when_there_is_no_log(tmp_path):
+    monitor = build(tmp_path / "no-existe.log")
+
+    run_one_iteration(monitor)
+
+    assert monitor._stop_event.esperas == [2]
+    assert monitor.monitoring is False
+
+
+class BrokenPath:
+    """Path cuyo stat falla, como un log borrado a mitad de lectura."""
+
+    def stat(self):
+        raise OSError("desaparecio")
+
+    def __str__(self):
+        return "x.log"
+
+
+def test_the_loop_survives_a_log_that_disappears_between_checks(monkeypatch):
+    monitor = build()
+    monitor.monitoring = True
+    monitor._stop_event = FakeStopEvent(parar=True)
+    monkeypatch.setattr(monitor, "_get_latest_log", lambda: BrokenPath())
+
+    monitor._monitor_loop(monitor._generation)
+
+    assert monitor._stop_event.esperas == [1]
+    assert monitor.monitoring is False
+
+
+class ScriptedStopEvent(FakeStopEvent):
+    """Event que responde una secuencia y después siempre corta."""
+
+    def __init__(self, respuestas):
+        super().__init__()
+        self.respuestas = list(respuestas)
+
+    def wait(self, segundos):
+        self.esperas.append(segundos)
+        return self.respuestas.pop(0) if self.respuestas else True
+
+
+def test_the_loop_keeps_waiting_while_there_is_no_log(monkeypatch):
+    monitor = build()
+    monitor.monitoring = True
+    monitor._stop_event = ScriptedStopEvent([False])
+    monkeypatch.setattr(monitor, "_get_latest_log", lambda: None)
+
+    monitor._monitor_loop(monitor._generation)
+
+    assert monitor._stop_event.esperas == [2, 2]
+    assert monitor.monitoring is False
+
+
+def test_the_loop_tries_again_after_a_failed_stat(tmp_path, monkeypatch):
+    ruta = tmp_path / "opencode.log"
+    ruta.write_text("", encoding="utf-8")
+    rutas = iter([BrokenPath(), ruta])
+    monitor = build()
+    monitor.monitoring = True
+    monitor._stop_event = ScriptedStopEvent([False])
+    monkeypatch.setattr(monitor, "_get_latest_log", lambda: next(rutas))
+
+    monitor._monitor_loop(monitor._generation)
+
+    assert monitor._stop_event.esperas == [1, 1]
+    assert monitor._current_file == ruta
+
+
+def test_the_loop_starts_again_from_zero_when_the_log_shrinks(tmp_path):
+    ruta = tmp_path / "opencode.log"
+    ruta.write_text("abc", encoding="utf-8")
+    monitor = build(ruta)
+    monitor._base_sizes = {str(ruta): 100}
+
+    run_one_iteration(monitor)
+
+    assert monitor.last_position == 3
+
+
+def test_the_loop_spawns_the_limit_callback_and_stops(tmp_path, monkeypatch):
+    ruta = tmp_path / "opencode.log"
+    ruta.write_text(line("usage limit reached") + "\n", encoding="utf-8")
+    monitor = build(ruta)
+    monitor._base_sizes = {str(ruta): 0}
+    disparos = []
+    monitor.on_limit = lambda: disparos.append("rotate")
+    monkeypatch.setattr(monitor, "_spawn", lambda callback: disparos.append(callback))
+
+    run_one_iteration(monitor)
+
+    assert disparos == [monitor.on_limit]
+    assert monitor.monitoring is False
+    assert monitor._last_trigger > 0
+
+
+def test_the_loop_reports_a_rate_limit_without_stopping(tmp_path, monkeypatch):
+    ruta = tmp_path / "opencode.log"
+    ruta.write_text(line("too many requests") + "\n", encoding="utf-8")
+    monitor = build(ruta)
+    monitor._base_sizes = {str(ruta): 0}
+    avisos = []
+    monitor.on_ask = lambda: avisos.append("ask")
+    monkeypatch.setattr(monitor, "_spawn", lambda callback: avisos.append(callback))
+
+    run_one_iteration(monitor)
+
+    # El rate limit se avisa, pero no corta el monitoreo por sí solo: lo corta
+    # el stop_event al final de la iteración.
+    assert avisos == [monitor.on_ask]
+    assert monitor._stop_event.esperas == [1]
+
+
+def test_start_replaces_a_previous_loop(tmp_path):
+    ruta = tmp_path / "opencode.log"
+    ruta.write_text("", encoding="utf-8")
+    monitor = build(ruta)
+    viejo = threading.Thread(target=monitor._stop_event.wait, daemon=True)
+    viejo.start()
+    monitor.monitor_thread = viejo
+    monitor.monitoring = True
+
+    monitor.start()
+    try:
+        assert viejo.is_alive() is False
+        assert monitor.monitor_thread is not viejo
+        assert monitor.monitoring is True
+        assert monitor.is_monitoring() is True
+    finally:
+        monitor.stop()
+
+
+def test_stop_before_starting_does_nothing():
+    monitor = build()
+
+    monitor.stop()
+
+    assert monitor._generation == 0
+    assert monitor.monitor_thread is None
+    assert monitor._stop_event.is_set() is False
 
 
 # --- ciclo completo -------------------------------------------------------
