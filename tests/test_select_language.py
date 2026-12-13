@@ -8,11 +8,13 @@ y guardan ``.language`` en ``tmp_path`` para no tocar el del repo.
 
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import select_language
+from utils import keyboard
 
 OPTIONS = [("PORTUGUES", "pt"), ("ENGLISH", "en")]
 
@@ -252,3 +254,58 @@ def test_a_write_failure_is_reported_but_the_cli_still_starts(picker, tmp_path, 
 
     assert "Aviso: não foi possível salvar o idioma" in capsys.readouterr().out
     assert picker.calls[0][-1] == "pt"
+
+
+# --- importación y arranque del script ------------------------------------
+
+
+SELECT_FILE = Path(select_language.__file__).resolve()
+
+
+def test_the_colors_are_enabled_on_a_posix_tty(monkeypatch):
+    import io
+    import runpy
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+        def reconfigure(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(select_language.os, "name", "posix")
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(sys, "stdout", Tty())
+
+    espacio = runpy.run_path(str(SELECT_FILE), run_name="select_posix_ansi")
+
+    assert espacio["USE_ANSI"] is True
+    assert espacio["RED"] == "\033[91m"
+    assert espacio["RESET"] == "\033[0m"
+
+
+def test_the_script_entrypoint_exits_cleanly_on_ctrl_c(monkeypatch, capsys):
+    import builtins
+    import runpy
+
+    original = builtins.open
+
+    def open_without_the_language_file(file, *args, **kwargs):
+        if str(file).endswith(".language"):
+            raise OSError("sin archivo")
+        return original(file, *args, **kwargs)
+
+    def interrupt(blocking=False):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(builtins, "open", open_without_the_language_file)
+    monkeypatch.setattr(keyboard, "key_available", lambda timeout=0: True)
+    monkeypatch.setattr(keyboard, "read_key", interrupt)
+    monkeypatch.setattr(keyboard, "raw_terminal", nullcontext)
+
+    with pytest.raises(SystemExit) as fin:
+        runpy.run_path(str(SELECT_FILE), run_name="__main__")
+
+    assert fin.value.code == 0
+    assert "Encerrando..." in capsys.readouterr().out

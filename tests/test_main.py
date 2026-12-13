@@ -26,3 +26,21 @@ def test_ctrl_c_says_goodbye_and_exits_clean(monkeypatch, capsys):
 
     assert salida.value.code == 0
     assert "Encerrando..." in capsys.readouterr().out
+
+
+def test_the_script_entrypoint_survives_ctrl_c(monkeypatch, capsys):
+    import runpy
+    from pathlib import Path
+
+    import select_language as selector
+
+    def interrumpir():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(selector, "select_language", interrumpir)
+
+    with pytest.raises(SystemExit) as salida:
+        runpy.run_path(str(Path(main.__file__).resolve()), run_name="__main__")
+
+    assert salida.value.code == 0
+    assert "Encerrando..." in capsys.readouterr().out
