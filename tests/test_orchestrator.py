@@ -140,6 +140,63 @@ def build(config=None, opencode=None, connection=None, rotator=None, monitor=Non
     return Orchestrator(**piezas), piezas
 
 
+class ScriptedRotator(FakeRotator):
+    """Rotador con una secuencia de resultados, uno por intento."""
+
+    def __init__(self, results):
+        super().__init__()
+        self.results = list(results)
+
+    def rotate(self, max_retries=1):
+        self.llamadas.append(max_retries)
+        if len(self.results) > 1:
+            return self.results.pop(0)
+        return self.results[0]
+
+
+class ScriptedOpenCode(FakeOpenCode):
+    """OpenCode falso para ``_run_unlock``: probe, resume y start con guion."""
+
+    def __init__(self, session=("ses_1", "opencode/old", None), session_error=None,
+                 probes=(), resumes=(), start_ok=True, service_running=False):
+        super().__init__()
+        self.session = session
+        self.session_error = session_error
+        self.probes = list(probes)
+        self.resumes = list(resumes)
+        self.start_ok = start_ok
+        self.service_running = service_running
+        self.stopped_service = 0
+        self.retry_ms = 0
+
+    def latest_session(self, cwd=None):
+        if self.session_error:
+            raise self.session_error
+        return self.session
+
+    def probe(self, proxy_url, cwd=None, model=None):
+        self.calls.append(("probe", model))
+        return self.probes.pop(0) if self.probes else ("ok", "pong")
+
+    def resume(self, proxy_url, cwd=None, model=None, session_id=None):
+        self.calls.append(("resume", model, session_id))
+        return self.resumes.pop(0) if self.resumes else ("ok", "listo")
+
+    def retry_after_ms(self, detail):
+        return self.retry_ms
+
+    def is_service_running(self):
+        return self.service_running
+
+    def stop_service(self):
+        self.stopped_service += 1
+        self.calls.append(("stop_service",))
+
+    def start(self, folder=None, proxy_url=None, continue_session=True, session_id=None):
+        self.calls.append(("start", folder, proxy_url, continue_session, session_id))
+        return self.start_ok
+
+
 # --- orden de los modelos ------------------------------------------------
 
 
@@ -549,3 +606,106 @@ def test_the_constructor_wires_the_monitor_callbacks():
 
     assert monitor.on_limit == orch.handle_limit_detected
     assert monitor.on_ask == orch.handle_rate_limit_detected
+
+
+# --- desbloqueo completo --------------------------------------------------
+
+
+def test_stick_model_warns_when_the_tui_state_cannot_be_written():
+    opencode = FakeOpenCode()
+    opencode.tui_ok = False
+    orch, _ = build(opencode=opencode)
+
+    orch._stick_model("ses", "opencode/viejo", "opencode/nuevo")
+
+    assert opencode.tui_model_calls == 1
+    assert opencode.sesion_model_calls == 1
+
+
+def test_stick_model_warns_when_the_conversation_cannot_be_pinned():
+    opencode = FakeOpenCode()
+    opencode.sesion_ok = False
+    orch, _ = build(opencode=opencode)
+
+    orch._stick_model("ses", "opencode/viejo", "opencode/nuevo")
+
+    assert opencode.modelo_sesion == [("ses", "opencode/nuevo")]
+
+
+def test_unlock_survives_a_broken_session_read_and_retries_the_rotation(monkeypatch):
+    dormidas = []
+    monkeypatch.setattr("core.orchestrator.time.sleep", dormidas.append)
+    opencode = ScriptedOpenCode(
+        session_error=RuntimeError("base rota"),
+        service_running=True,
+        probes=[("timeout", "tarde"), ("ok", "pong")],
+        resumes=[("ok", "listo")],
+    )
+    rotator = ScriptedRotator([False, True, True])
+    monitor = FakeMonitor()
+    orch, _ = build(
+        FakeConfig({"hunt_max": 3, "retry_delay": 4}),
+        opencode=opencode,
+        rotator=rotator,
+        monitor=monitor,
+    )
+
+    orch._run_unlock()
+
+    assert opencode.stopped_service == 1
+    assert rotator.llamadas == [1, 1, 1]
+    assert 4 in dormidas
+    assert ("resume", None, None) in opencode.calls
+    assert any(call[0] == "start" and call[4] is None for call in opencode.calls)
+    assert orch.last_result == "desbloqueado"
+    assert orch.rotation_count == 1
+    assert monitor.parado == 1
+    assert monitor.iniciado == 1
+
+
+def test_unlock_falls_back_over_burned_and_timed_out_models(monkeypatch):
+    monkeypatch.setattr("core.orchestrator.time.sleep", lambda seconds: None)
+    opencode = ScriptedOpenCode(
+        session=("ses_2", "opencode/old", None),
+        probes=[("burned", "sin cuota"), ("burned", "otra"), ("timeout", "tarde"), ("broken", "boom")],
+        resumes=[("ok", "listo")],
+    )
+    opencode.retry_ms = 3_600_000
+    orch, _ = build(
+        FakeConfig(
+            {
+                "hunt_max": 1,
+                "retry_delay": 0,
+                "probe_model": "opencode/main",
+                "model_candidates": ["opencode/a", "opencode/b", "opencode/c"],
+            }
+        ),
+        opencode=opencode,
+        rotator=ScriptedRotator([True]),
+    )
+
+    orch._run_unlock()
+
+    assert ("resume", "opencode/c", "ses_2") in opencode.calls
+    assert opencode.modelo_tui == ["opencode/c"]
+    assert opencode.modelo_sesion == [("ses_2", "opencode/c")]
+    assert orch.model_switch_count == 1
+    assert orch.last_result == "desbloqueado"
+
+
+def test_unlock_reports_when_opencode_cannot_be_reopened(monkeypatch):
+    monkeypatch.setattr("core.orchestrator.time.sleep", lambda seconds: None)
+    opencode = ScriptedOpenCode(probes=[("ok", "pong")], resumes=[("ok", "listo")], start_ok=False)
+    monitor = FakeMonitor()
+    orch, _ = build(
+        FakeConfig({"hunt_max": 1, "retry_delay": 0}),
+        opencode=opencode,
+        rotator=ScriptedRotator([True]),
+        monitor=monitor,
+    )
+
+    orch._run_unlock()
+
+    assert orch.last_result == "falha ao reabrir"
+    assert orch.rotation_count == 0
+    assert monitor.iniciado == 0
