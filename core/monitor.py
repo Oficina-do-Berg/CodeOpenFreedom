@@ -152,7 +152,7 @@ class LogMonitor:
         if match and self.start_utc and match.group(1) < self.start_utc:
             return None
 
-        low = line.lower()
+        low = " ".join(line.lower().split())
         if any(r.search(low) for r in self._noop_re):
             return 'noop'
         if any(r.search(low) for r in self._rotate_re):
@@ -208,19 +208,19 @@ class LogMonitor:
                 # pequena espera para o bloco de erro terminar de ser escrito
                 if self._stop_event.wait(settle):
                     return None
-                after = self._read_from(path)
-                if after:
-                    lines = lines + after.splitlines()
+                # O rotate já é conclusivo: basta consumir o que chegou
+                # durante a espera, sem reclassificar.
+                self._read_from(path)
 
-            if any(self.classify_line(line) == 'rotate' for line in lines):
-                return 'rotate'
-            if any(self.classify_line(line) == 'ask' for line in lines):
-                return 'ask'
-            return None
+            return 'rotate'
 
         return 'ask'
 
     def _spawn(self, callback: Optional[Callable]) -> None:
+        # O callback já chega pronto: qualquer valor variável (índice de laço,
+        # caminho, etc.) deve ser ligado *antes* daqui — via functools.partial ou
+        # argumento padrão (`lambda i=i: ...`). Caso contrário a thread lê o valor
+        # final da variável, não o do momento em que foi criada.
         if callback:
             threading.Thread(target=callback, daemon=True).start()
 

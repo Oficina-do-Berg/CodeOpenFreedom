@@ -142,7 +142,7 @@ class Orchestrator:
                 logger.info(f"📌 Modelo {new_model} na frente dos recentes do TUI.")
             else:
                 logger.warning(
-                    f"⚠️ Não consegui atualizar o model.json do TUI; "
+                    "⚠️ Não consegui atualizar o model.json do TUI; "
                     "ele pode reabrir no modelo antigo."
                 )
         if hasattr(self.opencode, 'set_session_model'):

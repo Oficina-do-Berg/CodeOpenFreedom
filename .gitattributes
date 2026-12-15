@@ -1,0 +1,20 @@
+# Normaliza los finales de línea al hacer checkout.
+* text=auto
+
+# Este archivo no se normaliza a CRLF: cualquier edición futura quedaría ruidosa.
+.gitattributes text eol=lf
+
+# Los lanzadores y el paquete se ejecutan en Linux: siempre LF, incluso en un
+# checkout de Windows. Con CRLF bash falla con "bad interpreter".
+*.sh   text eol=lf
+*.run  text eol=lf
+*.py   text eol=lf
+*.md   text eol=lf
+
+# Scripts de Windows: siempre CRLF.
+*.bat  text eol=crlf
+
+# Imágenes: binarios, sin traducción.
+*.png  binary
+*.jpg  binary
+*.ico  binary

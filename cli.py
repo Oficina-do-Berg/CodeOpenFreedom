@@ -7,8 +7,12 @@ by OFICINA-DO-BERG
 import os
 import sys
 import time
-import msvcrt
 import io
+from pathlib import Path
+from utils.keyboard import key_available, raw_terminal, read_key, flush_keys
+
+# Permite rodar este arquivo de qualquer diretório de trabalho
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Configurar UTF-8 para Windows
 if sys.platform == 'win32':
@@ -25,7 +29,10 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 # Detectar suporte ANSI
-USE_ANSI = os.environ.get('WT_SESSION') or os.environ.get('TERM_PROGRAM') == 'vscode'
+if os.name == 'nt':
+    USE_ANSI = os.environ.get('WT_SESSION') or os.environ.get('TERM_PROGRAM') == 'vscode'
+else:
+    USE_ANSI = sys.stdout.isatty() and os.environ.get('TERM', '') != 'dumb'
 
 # Cores
 if USE_ANSI:
@@ -64,6 +71,7 @@ TRANSLATIONS = {
         'rotate_ip': 'ROTACIONAR IP',
         'deep_reset': 'RESET PROFUNDO',
         'help': 'AJUDA',
+        'help_title': 'AJUDA - COMO USAR O CODEOPEN',
         'exit': 'SAIR',
         'navigate': 'Use W/S ou ↑/↓ | ENTER | ESC para sair',
         'press_key': 'Pressione qualquer tecla'
@@ -80,6 +88,7 @@ TRANSLATIONS = {
         'rotate_ip': 'ROTATE IP',
         'deep_reset': 'DEEP RESET',
         'help': 'HELP',
+        'help_title': 'HELP - HOW TO USE CODEOPEN',
         'exit': 'EXIT',
         'navigate': 'Use W/S or ↑/↓ | ENTER | ESC to exit',
         'press_key': 'Press any key'
@@ -99,7 +108,8 @@ class CodeOpenCLI:
             self.monitor, self.config
         )
         self.current_option = 0
-        self.lang = lang
+        # idioma desconhecido (ex.: .language editado à mão) cai no padrão
+        self.lang = lang if lang in TRANSLATIONS else 'pt'
         self.update_menu_options()
     
     def update_menu_options(self):
@@ -129,7 +139,10 @@ class CodeOpenCLI:
         return TRANSLATIONS[self.lang].get(key, key)
     
     def clear_screen(self):
-        os.system('cls')
+        if USE_ANSI:
+            print('\033[2J\033[H', end='', flush=True)
+        else:
+            os.system('cls' if os.name == 'nt' else 'clear')
     
     def draw_screen(self):
         self.clear_screen()
@@ -169,41 +182,27 @@ class CodeOpenCLI:
         print(f"  {DIM_WHITE}{self.t('navigate')}{RESET}")
     
     def get_key(self):
-        if msvcrt.kbhit():
-            key = msvcrt.getch()
-            
+        if key_available():
+            key = read_key()
             if key == b'\r':
-                while msvcrt.kbhit():
-                    msvcrt.getch()
+                flush_keys()
                 return 'enter'
-            
             if key == b'\x1b':
-                while msvcrt.kbhit():
-                    msvcrt.getch()
+                flush_keys()
                 return 'esc'
-            
-            if key in (b'\x00', b'\xe0'):
-                arrow = msvcrt.getch()
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-                
-                if arrow == b'H':
-                    return 'up'
-                elif arrow == b'P':
-                    return 'down'
-            
-            if key.upper() == b'W':
-                while msvcrt.kbhit():
-                    msvcrt.getch()
+            if key in (b'\x00H', b'\xe0H'):
+                flush_keys()
                 return 'up'
-            
-            if key.upper() == b'S':
-                while msvcrt.kbhit():
-                    msvcrt.getch()
+            if key in (b'\x00P', b'\xe0P'):
+                flush_keys()
                 return 'down'
-            
-            while msvcrt.kbhit():
-                msvcrt.getch()
+            if key.upper() == b'W':
+                flush_keys()
+                return 'up'
+            if key.upper() == b'S':
+                flush_keys()
+                return 'down'
+            flush_keys()
         
         return None
     
@@ -284,11 +283,14 @@ class CodeOpenCLI:
                     print(f"  {WHITE}Instale com: {RED}npm install -g @opencode/cli{RESET}\n")
                 else:
                     print(f"  {RED}ERRO: Falha ao estabelecer conexão com o proxy WARP.{RESET}")
-                    print(f"  {WHITE}Certifique-se de que o aplicativo Cloudflare WARP está ABERTO e LIGADO.{RESET}")
+                    if os.name == 'nt':
+                        print(f"  {WHITE}Certifique-se de que o aplicativo Cloudflare WARP está ABERTO e LIGADO.{RESET}")
+                    else:
+                        print(f"  {WHITE}Verifique se warp-cli funciona e se esta versão aceita o modo proxy local.{RESET}")
                     print(f"  {DIM_WHITE}Verifique também os logs em ~/.opencode-infinity-simple/logs/{RESET}\n")
         
         print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        read_key(blocking=True)
         self.update_menu_options()
     
     def new_chat(self):
@@ -322,7 +324,7 @@ class CodeOpenCLI:
             print(f"  {DIM_WHITE}Verifique os logs em ~/.opencode-infinity-simple/logs/{RESET}\n")
 
         print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        read_key(blocking=True)
         self.update_menu_options()
 
     def rotate_ip(self):
@@ -366,7 +368,7 @@ class CodeOpenCLI:
                     self.monitor.start()
         
         print(f"\n  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        read_key(blocking=True)
         self.update_menu_options()
     
     def deep_reset(self):
@@ -382,18 +384,21 @@ class CodeOpenCLI:
         print(f"  {DIM_WHITE}{'─' * 60}{RESET}\n")
         print(f"  {WHITE}O que vai acontecer (Padrão Original C++):{RESET}\n")
         print(f"  {WHITE}1. Parar OpenCode (se estiver rodando){RESET}")
-        print(f"  {WHITE}2. Arquivar bancos de dados e storage no Desktop{RESET}")
+        print(f"  {WHITE}2. Arquivar bancos de dados e storage{RESET}")
         print(f"  {WHITE}3. Fazer backup e deletar tokens de autenticação{RESET}")
-        print(f"  {WHITE}4. Remover snapshots DPAPI (impede restauração de sessão){RESET}")
-        print(f"  {WHITE}5. Limpar pasta de cache (~/.cache/opencode){RESET}")
+        if os.name == 'nt':
+            print(f"  {WHITE}4. Remover snapshots DPAPI (impede restauração de sessão){RESET}")
+        else:
+            print(f"  {WHITE}4. Remover snapshots locais de autenticação{RESET}")
+        print(f"  {WHITE}5. Limpar pasta de cache ({self.opencode.get_cache_folder()}){RESET}")
         print(f"  {WHITE}6. Rotacionar IP e renovar registro via WARP{RESET}\n")
         print(f"  {RED}IMPORTANTE:{RESET}")
-        print(f"  {DIM_WHITE}- Seus chats ficam salvos em: Desktop\\opencode_chats_archiviate{RESET}")
-        print(f"  {DIM_WHITE}- Backup dos tokens em: %LOCALAPPDATA%\\opencode-infinite\\backup\\auth{RESET}")
+        print(f"  {DIM_WHITE}- Seus chats ficam salvos em: {self.opencode._desktop_dir() / 'opencode_chats_archiviate'}{RESET}")
+        print(f"  {DIM_WHITE}- Backup dos tokens em: {self.opencode.get_auth_backup_root()}{RESET}")
         print(f"  {DIM_WHITE}- Você precisará fazer login novamente no OpenCode{RESET}\n")
         print(f"  {RED}Confirmar? (S/N ou Y/N):{RESET} ", end='', flush=True)
         
-        key = msvcrt.getch().upper()
+        key = read_key(blocking=True).upper()
         print()
         
         if key in (b'S', b'Y'):
@@ -406,7 +411,7 @@ class CodeOpenCLI:
             success = self.rotator.rotate(deep_reset=True)
             if success:
                 print(f"\n  {RED}SUCESSO!{RESET}")
-                print(f"  {WHITE}Chats arquivados em: Desktop\\opencode_chats_archiviate{RESET}")
+                print(f"  {WHITE}Chats arquivados em: {self.opencode._desktop_dir() / 'opencode_chats_archiviate'}{RESET}")
                 print(f"  {WHITE}Cache limpo e novo registro WARP ativo com IP novo.{RESET}\n")
 
                 if self.opencode.supports_service():
@@ -428,12 +433,12 @@ class CodeOpenCLI:
             print(f"\n  {DIM_WHITE}Operacao cancelada{RESET}\n")
         
         print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        read_key(blocking=True)
         self.update_menu_options()
     
     def show_help(self):
         self.clear_screen()
-        print(f"\n  {BOLD_RED}AJUDA - COMO USAR O CODEOPEN{RESET}")
+        print(f"\n  {BOLD_RED}{self.t('help_title')}{RESET}")
         print(f"  {DIM_WHITE}{'─' * 65}{RESET}\n")
         
         if self.lang == 'pt':
@@ -461,7 +466,10 @@ class CodeOpenCLI:
             
             print(f"  {RED}5. REQUISITOS (CLOUDFLARE WARP & PROXY):{RESET}")
             print(f"     {WHITE}• Precisa do Cloudflare WARP instalado: {RED}https://1.1.1.1/{RESET}")
-            print(f"     {BOLD_RED}• OBRIGATÓRIO:{RESET} {WHITE}Abra o Cloudflare WARP e ligue-o antes de usar o script!{RESET}")
+            if os.name == 'nt':
+                print(f"     {BOLD_RED}• OBRIGATÓRIO:{RESET} {WHITE}Abra o Cloudflare WARP e ligue-o antes de usar o script!{RESET}")
+            else:
+                print(f"     {BOLD_RED}• OBRIGATÓRIO:{RESET} {WHITE}O serviço WARP e o comando warp-cli precisam estar instalados e ativos.{RESET}")
             print(f"     {WHITE}• NÃO é necessário configurar proxy ou porta 40000 manualmente:{RESET}")
             print(f"     {DIM_WHITE}  O CodeOpen configura o modo proxy e a porta 40000 de forma{RESET}")
             print(f"     {DIM_WHITE}  100% automática através do comando warp-cli.{RESET}\n")
@@ -490,16 +498,82 @@ class CodeOpenCLI:
             
             print(f"  {RED}5. REQUIREMENTS (WARP & PROXY PORT 40000):{RESET}")
             print(f"     {WHITE}• Requires Cloudflare WARP installed: {RED}https://1.1.1.1/{RESET}")
-            print(f"     {BOLD_RED}• MANDATORY:{RESET} {WHITE}Open Cloudflare WARP and connect it before starting!{RESET}")
+            if os.name == 'nt':
+                print(f"     {BOLD_RED}• MANDATORY:{RESET} {WHITE}Open Cloudflare WARP and connect it before starting!{RESET}")
+            else:
+                print(f"     {BOLD_RED}• REQUIRED:{RESET} {WHITE}Cloudflare WARP and warp-cli must be installed and running.{RESET}")
             print(f"     {WHITE}• NO manual proxy or port configuration is needed:{RESET}")
             print(f"     {DIM_WHITE}  CodeOpen configures proxy mode on local port 40000 100%{RESET}")
             print(f"     {DIM_WHITE}  automatically through warp-cli commands.{RESET}\n")
             
         print(f"  {DIM_WHITE}{'─' * 65}{RESET}")
         print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        read_key(blocking=True)
         self.update_menu_options()
     
+    def print_doctor(self):
+        """Diagnóstico somente leitura: não inicia, rotaciona nem apaga nada."""
+        self.clear_screen()
+        print(f"{RED}{LOGO}{RESET}")
+        print(f"  {BOLD_RED}DIAGNOSTICO{RESET} {DIM_WHITE}(doctor - somente leitura){RESET}")
+        print(f"  {DIM_WHITE}{'─' * 62}{RESET}\n")
+
+        def mark(value):
+            return f"{GREEN}OK{RESET}" if value else f"{BOLD_RED}FALTA{RESET}"
+
+        config_file = self.config.config_file
+        print(f"  Python        : {sys.version.split()[0]}  ({sys.platform})")
+        print(f"  Diretorio     : {os.getcwd()}")
+        print(f"  Config        : {mark(config_file.exists())} {config_file}")
+        print(f"  Idioma        : {self.lang}")
+        print(
+            f"  Metodo        : {self.config.get('connection_method', 'WARP')}"
+            f"   auto_rotate={self.config.get('auto_rotate', True)}"
+            f"   hunt_max={self.config.get('hunt_max')}"
+        )
+
+        logs_dir = Path.home() / ".opencode-infinity-simple" / "logs"
+        logs = sorted(logs_dir.glob("*.log")) if logs_dir.exists() else []
+        print(f"  Logs          : {mark(logs_dir.exists())} {len(logs)} arquivo(s) em {logs_dir}")
+
+        warp_ok = self.connection.check_warp_installed()
+        print(f"  WARP          : {mark(warp_ok)} {self.connection.warp_cli}")
+        if warp_ok:
+            status = self.connection.warp_call(['status'], timeout=8)
+            text = (status.stdout or '') + (status.stderr or '')
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            print(f"  WARP status   : {lines[-1] if lines else 'sem resposta'}")
+            direct_ip = self.connection.get_current_ip(use_proxy=False)
+            print(f"  IP direto     : {direct_ip or 'indisponivel'}")
+
+        opencode_path = self.opencode.find_opencode()
+        print(f"  OpenCode      : {mark(opencode_path)} {opencode_path or 'nao encontrado'}")
+        if opencode_path:
+            tui = self.opencode.find_running_pid()
+            service = self.opencode.find_service_pid()
+            print(f"  TUI           : {f'rodando (PID {tui})' if tui else 'parado'}"
+                  f"   servico: {f'rodando (PID {service})' if service else 'parado'}")
+
+        session_id, model, folder = self.opencode.latest_session()
+        print(f"  Sessao recente: {session_id or 'nenhuma'}   modelo: {model or 'padrao'}")
+        if folder:
+            print(f"                  pasta: {folder}")
+
+        data = self.opencode.get_data_folder()
+        auth = self.opencode.get_auth_file()
+        creds = self.opencode.get_credential_count()
+        print(f"  Dados         : {mark(data.exists())} {data}")
+        if creds is None:
+            print(f"  Credenciais   : {DIM_WHITE}nao verificavel (sem opencode.db){RESET}")
+        else:
+            print(f"  Credenciais   : {mark(creds > 0)} {creds} em opencode.db")
+        print(f"  auth.json     : {DIM_WHITE}legado ({'presente' if auth.exists() else 'ausente'}){RESET}"
+              f" {DIM_WHITE}- o reset apaga as credenciais junto com o banco{RESET}")
+
+        print()
+        print(f"  {DIM_WHITE}{'─' * 62}{RESET}")
+        print(f"  {DIM_WHITE}Nada foi iniciado ou alterado. Log detalhado em {logs_dir}{RESET}\n")
+
     def exit_app(self):
         self.clear_screen()
         print(f"\n\n  {BOLD_RED}CodeOpen{RESET}")
@@ -512,14 +586,41 @@ class CodeOpenCLI:
             self.opencode.stop()
 
 
+def parse_args(argv):
+    """`python cli.py [pt|en] [--doctor] [--help]`"""
+    lang = None
+    doctor = False
+    for arg in argv:
+        low = arg.lower()
+        if low in ('--doctor', '-d'):
+            doctor = True
+        elif low in ('--help', '-h'):
+            print("\n  CodeOpen CLI\n")
+            print("  uso: python cli.py [pt|en] [--doctor]\n")
+            print("    --doctor   diagnostico somente leitura (nao inicia nada)\n")
+            raise SystemExit(0)
+        elif low in TRANSLATIONS:
+            lang = low
+    return lang, doctor
+
+
 if __name__ == "__main__":
-    lang = 'pt'
-    if len(sys.argv) > 1:
-        lang = sys.argv[1]
-    
+    lang, doctor = parse_args(sys.argv[1:])
+
+    if not lang:
+        # lembra a última escolha do seletor de idioma (.language)
+        try:
+            lang = Path(__file__).with_name('.language').read_text(encoding='utf-8').strip()
+        except OSError:
+            lang = 'pt'
+
     cli = CodeOpenCLI(lang=lang)
-    
+
     try:
-        cli.main_menu()
+        if doctor:
+            cli.print_doctor()
+        else:
+            with raw_terminal():
+                cli.main_menu()
     except KeyboardInterrupt:
         cli.exit_app()

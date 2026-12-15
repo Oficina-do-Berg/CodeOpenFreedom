@@ -3,6 +3,7 @@ Gerenciamento de Conexões (WARP/Tor/Proxy)
 """
 
 import ipaddress
+import os
 import subprocess
 import requests
 import time
@@ -22,49 +23,69 @@ class ConnectionManager:
         self.proxy_url = None
         self.warp_cli = "warp-cli"  # Comando padrão, pode ser caminho completo
         
+    @staticmethod
+    def _parse_trace(text: str) -> Tuple[Optional[str], Optional[str]]:
+        """Extrai (ip, warp) do trace (formato: ip=X.X.X.X\nwarp=on\n...)."""
+        ip = None
+        warp_status = None
+        for line in (text or '').strip().split('\n'):
+            if line.startswith('ip='):
+                ip = line.split('=', 1)[1].strip()
+            elif line.startswith('warp='):
+                warp_status = line.split('=', 1)[1].strip()
+        return ip, warp_status
+
+    def _trace_urls(self) -> list:
+        """check_ip_url da config, com o trace da Cloudflare como reserva."""
+        configured = self.config.get('check_ip_url') if self.config else None
+        default = "https://www.cloudflare.com/cdn-cgi/trace"
+        urls = []
+        for url in (configured, default):
+            if url and url not in urls:
+                urls.append(url)
+        return urls
+
     def get_current_ip(self, use_proxy: bool = True) -> Optional[str]:
-        """Obtém IP atual através do Cloudflare Trace (igual ao original)"""
-        try:
-            # URL do trace do Cloudflare (igual ao opencode-infinite original)
-            trace_url = "https://www.cloudflare.com/cdn-cgi/trace"
-            
-            # Se tiver proxy e use_proxy=True, usar o proxy
-            proxies = None
+        """Obtém IP atual através do trace (config['check_ip_url'] ou Cloudflare)."""
+        # Se tiver proxy e use_proxy=True, usar o proxy
+        proxies = None
+        if use_proxy and self.proxy_url:
+            proxies = {
+                'http': self.proxy_url,
+                'https': self.proxy_url
+            }
+
+        last_error = None
+        for trace_url in self._trace_urls():
+            try:
+                response = requests.get(trace_url, proxies=proxies, timeout=10)
+            except Exception as e:
+                # tenta a próxima URL; só reporta se todas falharem
+                last_error = e
+                continue
+
+            if response.status_code != 200:
+                last_error = f"HTTP {response.status_code}"
+                continue
+
+            ip, warp_status = self._parse_trace(response.text)
+
+            # Se usar proxy WARP, DEVE ter warp=on ou warp=plus
             if use_proxy and self.proxy_url:
-                proxies = {
-                    'http': self.proxy_url,
-                    'https': self.proxy_url
-                }
-            
-            response = requests.get(trace_url, proxies=proxies, timeout=10)
-            
-            if response.status_code == 200:
-                # Parse do trace (formato: ip=X.X.X.X\nwarp=on\nloc=XX\n...)
-                lines = response.text.strip().split('\n')
-                ip = None
-                warp_status = None
-                
-                for line in lines:
-                    if line.startswith('ip='):
-                        ip = line.split('=', 1)[1]
-                    elif line.startswith('warp='):
-                        warp_status = line.split('=', 1)[1]
-                
-                # Se usar proxy WARP, DEVE ter warp=on ou warp=plus
-                if use_proxy and self.proxy_url:
-                    if warp_status in ['on', 'plus']:
-                        return ip
-                    else:
-                        logger.warning(f"  ⚠️ Trace não passou pelo WARP: warp={warp_status}")
-                        return None
-                else:
-                    # Conexão direta, retornar IP sem verificar WARP
+                if warp_status in ['on', 'plus'] and ip:
                     return ip
-            
-            return None
-        except Exception as e:
-            logger.error(f"Erro ao obter IP: {e}")
-            return None
+                # trace respondeu: trocar de URL não muda o resultado do WARP
+                logger.warning(f"  ⚠️ Trace não passou pelo WARP: warp={warp_status}")
+                return None
+
+            # Conexão direta, retornar IP sem verificar WARP
+            if ip:
+                return ip
+            last_error = "trace sem campo ip="
+
+        if last_error:
+            logger.error(f"Erro ao obter IP: {last_error}")
+        return None
     
     def check_warp_installed(self) -> bool:
         """Verifica se WARP está instalado"""
@@ -80,13 +101,6 @@ class ConnectionManager:
                 return True
         except Exception:
             pass
-        
-        # Tentar no local padrão de instalação
-        import os
-        warp_path = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
-        if os.path.exists(warp_path):
-            self.warp_cli = warp_path
-            return True
         
         return False
     
@@ -117,6 +131,7 @@ class ConnectionManager:
             result = self.warp_call(['disconnect'], timeout=10)
             self.proxy_url = None
             self.current_method = None
+            self.current_ip = None
             if result.returncode == 0:
                 logger.info("⏹️ WARP desconectado com sucesso")
                 return True, "WARP desconectado"
@@ -128,7 +143,10 @@ class ConnectionManager:
     
     def warp_call(self, args: list, timeout: int = 10) -> subprocess.CompletedProcess:
         """Executa warp-cli com --accept-tos (igual ao original C++)"""
-        cmd = [self.warp_cli, '--accept-tos'] + args
+        cmd = [self.warp_cli]
+        if os.name == 'nt':
+            cmd.append('--accept-tos')
+        cmd += args
         try:
             result = subprocess.run(
                 cmd,
@@ -224,6 +242,10 @@ class ConnectionManager:
             return raw.lower()
 
         if addr.version == 6:
+            # ::ffff:1.2.3.4 é um IPv4 disfarçado: recortar /64 daria "::/64"
+            # para qualquer endereço, e dois IPs diferentes pareceriam iguais.
+            if addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
             return str(ipaddress.ip_network(f"{addr}/64", strict=False))
         return str(addr)
 

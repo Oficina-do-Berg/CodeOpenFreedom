@@ -1,0 +1,11 @@
+{
+  "name": "zcode-quota-panel",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Panel local para ver la cuota de ZCode / Z.ai y solicitar/usar resets de cuota.",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  }
+}

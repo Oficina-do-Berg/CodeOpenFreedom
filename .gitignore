@@ -48,3 +48,15 @@ desktop.ini
 *.tmp
 *.bak
 *.old
+
+# Artefacto de empaquetado para Linux (se genera con empaquetar_cachyos.py)
+CodeOpenFreedom-CachyOS.run
+
+# Demos HTML soltos (landing pages, jogos) - não fazem parte do pacote Python
+demos/
+
+# Testes
+.pytest_cache/
+.cov/
+.coverage
+.coverage.*

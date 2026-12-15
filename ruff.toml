@@ -1,0 +1,9 @@
+# Configuração mínima do Ruff.
+# B023: "Function definition does not bind loop variable" — pega lambdas/closures
+# criadas dentro de `for` ou compreensões que capturam a variável do laço por
+# referência (late binding), ex.: [lambda: i for i in range(3)] -> [2, 2, 2].
+# Escopo intencionalmente restrito para não gerar ruído no código existente.
+line-length = 100
+
+[lint]
+select = ["B023"]
