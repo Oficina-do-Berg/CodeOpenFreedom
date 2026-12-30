@@ -40,11 +40,15 @@ class IPRotator:
         O número de tentativas é controlado aqui; `rotate_warp_ip` faz uma
         tentativa por chamada (sem retry aninhado).
         """
-        method = self.connection.current_method or self.config.get('connection_method', 'WARP')
+        method = (self.connection.current_method
+                  or self.config.get('connection_method', 'AUTO') or 'AUTO')
+        if method.upper() == 'AUTO':
+            method = 'WARP' if self.connection.check_warp_installed() else 'DIRECT'
         self.connection.current_method = method
 
         logger.info(f"🔄 Iniciando rotação de IP (método: {method})...")
 
+        deep_ok = True
         if deep_reset and self.opencode:
             logger.info("🔥 Executando DEEP RESET...")
             if self.opencode.opencode_path is None:
@@ -53,10 +57,14 @@ class IPRotator:
                 logger.info("✅ Chats arquivados, tokens e cache limpos")
             else:
                 logger.warning("⚠️ Deep reset teve avisos; prosseguindo com a rotação")
+                deep_ok = False
 
-        if method != "WARP":
-            logger.warning(f"⚠️ Rotação não implementada para {method}")
-            return False
+        if method.upper() != "WARP":
+            logger.warning(
+                f"⚠️ Rotação de IP indisponível no modo {method} (sem WARP). "
+                "O desbloqueio usará fallback de modelos livres."
+            )
+            return deep_ok if deep_reset else False
 
         retries = int(self.config.get('max_retries', 3)) if max_retries is None else int(max_retries)
         retries = max(1, retries)

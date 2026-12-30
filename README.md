@@ -44,6 +44,8 @@
 
 **CodeOpenFreedom** is an automated resilience and connectivity management layer engineered for software developers utilizing the **OpenCode CLI** on Windows systems.
 
+> **Linux support (this working copy):** `termios` key input, XDG paths, the TUI opened in a new terminal window (gnome-terminal / konsole / xterm / tmux / …), and optional WARP. Without `warp-cli` it runs in Direct mode and uses the free-model fallback. See [README.LINUX.md](README.LINUX.md) and run `./INSTALAR.sh` then `./INICIAR.sh`.
+
 Operating transparently between the local console and external API endpoints, the application provisions a dedicated local proxy tunnel via **Cloudflare WARP (local port 40000)** and watches the OpenCode log for real usage-limit errors. When a limit is confirmed, it identifies the conversation and its model in the local database, hunts for a route that accepts that model by rotating the WARP egress like the original launcher, validates each route with a real model call, and falls back to another free model when no route accepts it. It then resumes the same conversation with `-s`/`-m` and reopens the TUI.
 
 ---

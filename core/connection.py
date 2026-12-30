@@ -3,6 +3,8 @@ Gerenciamento de Conexões (WARP/Tor/Proxy)
 """
 
 import ipaddress
+import os
+import shutil
 import subprocess
 import requests
 import time
@@ -67,7 +69,7 @@ class ConnectionManager:
             return None
     
     def check_warp_installed(self) -> bool:
-        """Verifica se WARP está instalado"""
+        """Verifica se WARP está instalado (Windows e Linux)"""
         # Tentar primeiro no PATH
         try:
             result = subprocess.run(
@@ -80,14 +82,20 @@ class ConnectionManager:
                 return True
         except Exception:
             pass
-        
-        # Tentar no local padrão de instalação
-        import os
-        warp_path = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
-        if os.path.exists(warp_path):
-            self.warp_cli = warp_path
-            return True
-        
+
+        # Locais conhecidos: Windows, Linux (apt/tarball/snap)
+        candidates = [
+            shutil.which("warp-cli"),
+            r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe",
+            "/usr/bin/warp-cli",
+            "/usr/local/bin/warp-cli",
+            "/snap/bin/warp-cli",
+        ]
+        for candidate in candidates:
+            if candidate and os.path.exists(candidate):
+                self.warp_cli = candidate
+                return True
+
         return False
     
     def connect_warp(self) -> Tuple[bool, str]:
@@ -310,16 +318,32 @@ class ConnectionManager:
         logger.info(f"🔓 Conexão direta ativa. IP: {self.current_ip}")
         return True, "Conexão direta ativa"
     
-    def connect(self, method: str) -> Tuple[bool, str]:
-        """Conecta usando método especificado (WARP ou DIRECT)"""
-        method = method.upper()
-        
-        if method == "WARP":
-            return self.connect_warp()
-        elif method == "DIRECT":
+    def connect(self, method: Optional[str] = None) -> Tuple[bool, str]:
+        """Conecta usando AUTO (WARP se disponível, senão Direct), WARP ou DIRECT"""
+        method = (method or self.config.get('connection_method', 'AUTO') or 'AUTO').upper()
+
+        if method == "AUTO":
+            if self.check_warp_installed():
+                return self.connect_warp()
+            logger.warning(
+                "⚠️ warp-cli não encontrado; usando conexão direta. "
+                "A rotação de IP fica indisponível e o desbloqueio usa fallback de modelos livres."
+            )
             return self.connect_direct()
-        else:
-            return False, f"Método não suportado: {method}. Métodos disponíveis: WARP, DIRECT"
+
+        if method == "WARP":
+            if not self.check_warp_installed() and self.config.get('allow_direct_fallback', True):
+                logger.warning(
+                    "⚠️ Cloudflare WARP não está instalado; usando conexão direta. "
+                    "A rotação de IP fica indisponível e o desbloqueio usa fallback de modelos livres."
+                )
+                return self.connect_direct()
+            return self.connect_warp()
+
+        if method == "DIRECT":
+            return self.connect_direct()
+
+        return False, f"Método não suportado: {method}. Métodos disponíveis: AUTO, WARP, DIRECT"
     
     def disconnect(self) -> Tuple[bool, str]:
         """Desconecta método atual"""

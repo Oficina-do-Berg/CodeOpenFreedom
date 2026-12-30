@@ -36,7 +36,14 @@ class Orchestrator:
         self.config = config
         self.rotation_count = 0
         self.model_switch_count = 0
-        self.working_dir: Optional[str] = None
+        # Escopo padrão: a pasta de onde o CodeOpen foi chamado. Sem isso,
+        # o status (e o exit_app) enxergariam TUI de qualquer projeto.
+        self.working_dir: Optional[str] = os.getcwd()
+        if opencode_manager is not None and getattr(opencode_manager, 'working_dir', None) is None:
+            try:
+                opencode_manager.working_dir = self.working_dir
+            except Exception:
+                pass
         self.last_result = ""
         self.is_unlocking = False
 
@@ -242,64 +249,102 @@ class Orchestrator:
         last_retry_ms = 0
         broken = 0
 
-        logger.info(
-            f"2️⃣ Caçando uma rota que aceite {probe_model or 'o modelo padrão'} "
-            f"(até {hunt_max} rotações, igual ao main)..."
-        )
+        can_rotate = (self.connection.current_method or '').upper() == "WARP"
 
-        for attempt in range(1, hunt_max + 1):
-            logger.info(f"   Tentativa {attempt}/{hunt_max}: trocando o IP...")
-            if not self.rotator.rotate(max_retries=1):
-                logger.warning("   ⚠️ A rotação do WARP falhou; tentando de novo...")
+        if can_rotate:
+            logger.info(
+                f"2️⃣ Caçando uma rota que aceite {probe_model or 'o modelo padrão'} "
+                f"(até {hunt_max} rotações, igual ao main)..."
+            )
+
+            for attempt in range(1, hunt_max + 1):
+                logger.info(f"   Tentativa {attempt}/{hunt_max}: trocando o IP...")
+                if not self.rotator.rotate(max_retries=1):
+                    logger.warning("   ⚠️ A rotação do WARP falhou; tentando de novo...")
+                    time.sleep(retry_delay)
+                    continue
+
+                logger.info(f"   ✅ Nova rota: {self.connection.current_ip}")
+                self._restart_service()
+
+                if probe_enabled:
+                    status, detail = self.opencode.probe(
+                        self.connection.proxy_url, cwd=workdir, model=probe_model
+                    )
+
+                    if status == 'burned':
+                        last_retry_ms = max(last_retry_ms, self.opencode.retry_after_ms(detail))
+                        logger.warning(
+                            f"   ⚠️ A rota {attempt} ainda está limitada para "
+                            f"{probe_model or 'o modelo padrão'}; girando de novo..."
+                        )
+                        continue
+                    if status == 'timeout':
+                        logger.warning("   ⚠️ O probe não respondeu; girando de novo...")
+                        continue
+                    if status == 'broken':
+                        broken += 1
+                        logger.warning(
+                            f"   ⚠️ O probe falhou por outro motivo ({detail[:160]})."
+                        )
+                        if broken >= probe_broken_max:
+                            logger.warning(
+                                "   ⚠️ O probe está quebrado (não é limite). "
+                                "Continuando sem probe, como o .bat com PROBE=0."
+                            )
+                            probe_enabled = False
+                        continue
+
+                # Rota aprovada no probe (ou probe desativado): retomar a conversa.
+                ok, reason = self._resume_target(workdir, session_id, probe_model)
+                if ok:
+                    self._stick_model(session_id, original_model, probe_model)
+                    resumed = True
+                    unlock_reason = reason
+                    break
                 time.sleep(retry_delay)
-                continue
-
-            logger.info(f"   ✅ Nova rota: {self.connection.current_ip}")
-            self._restart_service()
-
+        else:
+            # Sem WARP (Linux sem warp-cli / modo Direct): não há como trocar
+            # o IP. Valida a rota atual uma vez com o modelo da conversa e,
+            # se não der, cai no fallback de modelos livres na mesma rota.
+            logger.info(
+                "2️⃣ Sem WARP: pulando a caça de IP. Validando a rota atual com "
+                f"{probe_model or 'o modelo padrão'}..."
+            )
             if probe_enabled:
                 status, detail = self.opencode.probe(
                     self.connection.proxy_url, cwd=workdir, model=probe_model
                 )
-
                 if status == 'burned':
                     last_retry_ms = max(last_retry_ms, self.opencode.retry_after_ms(detail))
                     logger.warning(
-                        f"   ⚠️ A rota {attempt} ainda está limitada para "
-                        f"{probe_model or 'o modelo padrão'}; girando de novo..."
+                        f"   ⚠️ A rota atual está limitada para {probe_model or 'o modelo padrão'}."
                     )
-                    continue
-                if status == 'timeout':
-                    logger.warning("   ⚠️ O probe não respondeu; girando de novo...")
-                    continue
-                if status == 'broken':
-                    broken += 1
-                    logger.warning(
-                        f"   ⚠️ O probe falhou por outro motivo ({detail[:160]})."
-                    )
-                    if broken >= probe_broken_max:
+                elif status == 'timeout':
+                    logger.warning("   ⚠️ O probe não respondeu.")
+                else:
+                    if status == 'broken':
                         logger.warning(
-                            "   ⚠️ O probe está quebrado (não é limite). "
-                            "Continuando sem probe, como o .bat com PROBE=0."
+                            f"   ⚠️ O probe falhou por outro motivo ({detail[:160]}); "
+                            "tentando retomar mesmo assim."
                         )
-                        probe_enabled = False
-                    continue
-
-            # Rota aprovada no probe (ou probe desativado): retomar a conversa.
-            ok, reason = self._resume_target(workdir, session_id, probe_model)
-            if ok:
-                self._stick_model(session_id, original_model, probe_model)
-                resumed = True
-                unlock_reason = reason
-                break
-            time.sleep(retry_delay)
+                    ok, reason = self._resume_target(workdir, session_id, probe_model)
+                    if ok:
+                        self._stick_model(session_id, original_model, probe_model)
+                        resumed = True
+                        unlock_reason = reason
+            else:
+                ok, reason = self._resume_target(workdir, session_id, probe_model)
+                if ok:
+                    self._stick_model(session_id, original_model, probe_model)
+                    resumed = True
+                    unlock_reason = reason
 
         # 3. Fallback do .bat (LIMIT_ACTION=provider): a caçada de IP não
         # resolveu; tenta outro modelo livre na rota atual.
         if not resumed and probe_enabled and self.config.get('model_switch_fallback', True):
             logger.info(
-                "3️⃣ Nenhuma rota aceitou esse modelo; tentando outro modelo livre "
-                "na rota atual (fallback do .bat)..."
+                "3️⃣ Tentando outro modelo livre na rota atual (fallback do .bat)..."
             )
             for model in self._model_candidates(probe_model):
                 if not model or model == probe_model:
@@ -386,7 +431,7 @@ class Orchestrator:
         self._quota_streak = 0
         self.last_result = ""
 
-        method = self.config.get('connection_method', 'WARP')
+        method = self.config.get('connection_method', 'AUTO') or 'AUTO'
         logger.info(f"1️⃣ Conectando via {method}...")
         success, msg = self.connection.connect(method)
         if not success:
@@ -400,14 +445,20 @@ class Orchestrator:
             # opção 1 do main (fresh start): IP novo + sessão nova. A cota
             # gratuita é por modelo; uma conversa nova usa o modelo padrão,
             # que costuma ter cota mesmo quando o modelo antigo esgotou.
-            logger.info("   Conversa nova: trocando o IP antes de abrir...")
-            if not self.rotator.rotate(max_retries=1):
-                logger.warning(
-                    "   ⚠️ Não consegui trocar o IP; abrindo a conversa nova mesmo assim."
-                )
+            logger.info("   Conversa nova: preparando rota antes de abrir...")
+            if (self.connection.current_method or '').upper() == "WARP":
+                if not self.rotator.rotate(max_retries=1):
+                    logger.warning(
+                        "   ⚠️ Não consegui trocar o IP; abrindo a conversa nova mesmo assim."
+                    )
+            else:
+                logger.info("   Sem WARP: abrindo a conversa nova na rota atual.")
 
-        # Reiniciar o serviço de background sob o novo proxy (padrão do main)
-        self._restart_service()
+        # Reiniciar o serviço de background sob o novo proxy (padrão do main).
+        # No modo Direct (sem proxy) não há rota nova: não reinicia o serviço
+        # para não atrapalhar outros TUIs/processos do usuário.
+        if self.connection.proxy_url:
+            self._restart_service()
 
         logger.info("2️⃣ Iniciando OpenCode...")
         success = self.opencode.start(

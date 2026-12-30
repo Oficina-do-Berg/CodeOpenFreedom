@@ -330,7 +330,8 @@ def test_comandos():
             return None
 
     manager.is_running = lambda *a, **k: False
-    with patch("core.opencode.subprocess.Popen", return_value=FakeProcess()) as popen, \
+    with patch("core.opencode.IS_WINDOWS", True), \
+         patch("core.opencode.subprocess.Popen", return_value=FakeProcess()) as popen, \
          patch("core.opencode.time.sleep", return_value=None):
         started = manager.start(
             proxy_url="http://127.0.0.1:40000",
@@ -344,7 +345,8 @@ def test_comandos():
         str(cmd),
     )
 
-    with patch("core.opencode.subprocess.Popen", return_value=FakeProcess()) as popen, \
+    with patch("core.opencode.IS_WINDOWS", True), \
+         patch("core.opencode.subprocess.Popen", return_value=FakeProcess()) as popen, \
          patch("core.opencode.time.sleep", return_value=None):
         started = manager.start(
             proxy_url="http://127.0.0.1:40000",

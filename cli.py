@@ -7,7 +7,6 @@ by OFICINA-DO-BERG
 import os
 import sys
 import time
-import msvcrt
 import io
 
 # Configurar UTF-8 para Windows
@@ -21,11 +20,12 @@ if sys.platform == 'win32':
 
 from core import Config, ConnectionManager, OpenCodeManager, IPRotator, LogMonitor, Orchestrator
 from utils.logger import get_logger
+from utils.terminal import KeyReader, clear_screen as clear_terminal, use_ansi, wait_key, ask_confirm
 
 logger = get_logger(__name__)
 
 # Detectar suporte ANSI
-USE_ANSI = os.environ.get('WT_SESSION') or os.environ.get('TERM_PROGRAM') == 'vscode'
+USE_ANSI = use_ansi()
 
 # Cores
 if USE_ANSI:
@@ -129,7 +129,7 @@ class CodeOpenCLI:
         return TRANSLATIONS[self.lang].get(key, key)
     
     def clear_screen(self):
-        os.system('cls')
+        clear_terminal()
     
     def draw_screen(self):
         self.clear_screen()
@@ -168,88 +168,64 @@ class CodeOpenCLI:
         print()
         print(f"  {DIM_WHITE}{self.t('navigate')}{RESET}")
     
-    def get_key(self):
-        if msvcrt.kbhit():
-            key = msvcrt.getch()
-            
-            if key == b'\r':
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-                return 'enter'
-            
-            if key == b'\x1b':
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-                return 'esc'
-            
-            if key in (b'\x00', b'\xe0'):
-                arrow = msvcrt.getch()
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-                
-                if arrow == b'H':
-                    return 'up'
-                elif arrow == b'P':
-                    return 'down'
-            
-            if key.upper() == b'W':
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-                return 'up'
-            
-            if key.upper() == b'S':
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-                return 'down'
-            
-            while msvcrt.kbhit():
-                msvcrt.getch()
-        
+    @staticmethod
+    def get_key(keys):
+        """Traduz a tecla lida pelo KeyReader para a navegação do menu."""
+        key = keys.get_key(timeout=0.05)
+        if key is None:
+            return None
+        if key == 'enter':
+            return 'enter'
+        if key == 'esc':
+            return 'esc'
+        if key in ('up', 'w', 'W'):
+            return 'up'
+        if key in ('down', 's', 'S'):
+            return 'down'
         return None
-    
+
     def main_menu(self):
         last_option = -1
         last_state = None
-        
-        while True:
-            status = self.orchestrator.get_status()
-            current_state = (
-                status['opencode_running'],
-                status['monitoring'],
-                status.get('is_unlocking', False),
-                status['connection']['connected'],
-                status['connection'].get('ip', ''),
-                status['rotation_count']
-            )
 
-            if current_state != last_state:
-                self.update_menu_options()
-                last_state = current_state
-                self.draw_screen()
-                last_option = self.current_option
-            
-            if self.current_option != last_option:
-                self.draw_screen()
-                last_option = self.current_option
-            
-            key = self.get_key()
-            
-            if key == 'up':
-                self.current_option = (self.current_option - 1) % len(self.menu_options)
-            elif key == 'down':
-                self.current_option = (self.current_option + 1) % len(self.menu_options)
-            elif key == 'enter':
-                _, action = self.menu_options[self.current_option]
-                if action == self.exit_app:
+        with KeyReader() as keys:
+            while True:
+                status = self.orchestrator.get_status()
+                current_state = (
+                    status['opencode_running'],
+                    status['monitoring'],
+                    status.get('is_unlocking', False),
+                    status['connection']['connected'],
+                    status['connection'].get('ip', ''),
+                    status['rotation_count']
+                )
+
+                if current_state != last_state:
+                    self.update_menu_options()
+                    last_state = current_state
+                    self.draw_screen()
+                    last_option = self.current_option
+
+                if self.current_option != last_option:
+                    self.draw_screen()
+                    last_option = self.current_option
+
+                key = self.get_key(keys)
+
+                if key == 'up':
+                    self.current_option = (self.current_option - 1) % len(self.menu_options)
+                elif key == 'down':
+                    self.current_option = (self.current_option + 1) % len(self.menu_options)
+                elif key == 'enter':
+                    _, action = self.menu_options[self.current_option]
+                    if action == self.exit_app:
+                        action()
+                        return
                     action()
+                    last_option = -1
+                elif key == 'esc':
+                    self.exit_app()
                     return
-                action()
-                last_option = -1
-            elif key == 'esc':
-                self.exit_app()
-                return
-            
-            time.sleep(0.05)
     
     def toggle_opencode(self):
         if getattr(self.orchestrator, 'is_unlocking', False):
@@ -270,25 +246,26 @@ class CodeOpenCLI:
         else:
             if self.orchestrator.monitor.is_monitoring():
                 self.orchestrator.monitor.stop()
-            print(f"\n  {WHITE}Iniciando OpenCode com Rotação Automática (WARP)...{RESET}\n")
+            print(f"\n  {WHITE}Iniciando OpenCode com monitoramento automático...{RESET}\n")
             success = self.orchestrator.start_full_flow()
             if success:
                 print(f"  {RED}OK - OpenCode iniciado com sucesso!{RESET}")
-                print(f"  {DIM_WHITE}Modo automático ativo: o IP trocará sozinho ao atingir limites.{RESET}\n")
+                print(f"  {DIM_WHITE}Modo automático ativo: ao atingir limites o CodeOpen troca de rota/modelo sozinho.{RESET}\n")
             else:
-                if not self.connection.check_warp_installed():
-                    print(f"  {RED}ERRO: Cloudflare WARP não foi encontrado!{RESET}")
-                    print(f"  {WHITE}Baixe e instale gratuitamente em: {RED}https://1.1.1.1/{RESET}\n")
-                elif not self.opencode.find_opencode():
+                if not self.opencode.find_opencode():
                     print(f"  {RED}ERRO: OpenCode não foi encontrado!{RESET}")
-                    print(f"  {WHITE}Instale com: {RED}npm install -g @opencode/cli{RESET}\n")
+                    print(f"  {WHITE}Instale o OpenCode CLI e garanta que 'opencode' está no PATH.{RESET}\n")
+                elif (self.config.get('connection_method') or 'AUTO').upper() == 'WARP' \
+                        and not self.connection.check_warp_installed() \
+                        and not self.config.get('allow_direct_fallback', True):
+                    print(f"  {RED}ERRO: Cloudflare WARP não foi encontrado!{RESET}")
+                    print(f"  {WHITE}Instale em: {RED}https://1.1.1.1/{RESET} ou use connection_method=DIRECT no config.{RESET}\n")
                 else:
-                    print(f"  {RED}ERRO: Falha ao estabelecer conexão com o proxy WARP.{RESET}")
-                    print(f"  {WHITE}Certifique-se de que o aplicativo Cloudflare WARP está ABERTO e LIGADO.{RESET}")
-                    print(f"  {DIM_WHITE}Verifique também os logs em ~/.opencode-infinity-simple/logs/{RESET}\n")
-        
+                    print(f"  {RED}ERRO: Falha ao iniciar o OpenCode.{RESET}")
+                    print(f"  {DIM_WHITE}Verifique os logs em ~/.opencode-infinity-simple/logs/{RESET}\n")
+
         print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        wait_key()
         self.update_menu_options()
     
     def new_chat(self):
@@ -312,17 +289,17 @@ class CodeOpenCLI:
             print(f"\n  {WHITE}Parando OpenCode e Monitoramento para a conversa nova...{RESET}\n")
             self.orchestrator.stop_flow()
 
-        print(f"\n  {WHITE}Iniciando CONVERSA NOVA com IP novo (padrão do main)...{RESET}\n")
+        print(f"\n  {WHITE}Iniciando CONVERSA NOVA...{RESET}\n")
         success = self.orchestrator.start_full_flow(fresh=True)
         if success:
-            print(f"  {RED}OK - Conversa nova aberta com IP novo!{RESET}")
+            print(f"  {RED}OK - Conversa nova aberta!{RESET}")
             print(f"  {DIM_WHITE}A conversa antiga continua guardada: use INICIAR OPENCODE para voltar a ela.{RESET}\n")
         else:
             print(f"  {RED}ERRO: Falha ao abrir a conversa nova.{RESET}")
             print(f"  {DIM_WHITE}Verifique os logs em ~/.opencode-infinity-simple/logs/{RESET}\n")
 
         print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        wait_key()
         self.update_menu_options()
 
     def rotate_ip(self):
@@ -334,6 +311,15 @@ class CodeOpenCLI:
             return
 
         self.clear_screen()
+        if not self.connection.check_warp_installed():
+            print(f"\n  {YELLOW}Cloudflare WARP (warp-cli) não está instalado neste sistema.{RESET}")
+            print(f"  {DIM_WHITE}No Linux, instale o cliente WARP (https://developers.cloudflare.com/warp-client/) para trocar o IP.{RESET}")
+            print(f"  {DIM_WHITE}Sem WARP o CodeOpen usa conexão direta e fallback de modelos livres nos limites.{RESET}\n")
+            print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
+            wait_key()
+            self.update_menu_options()
+            return
+
         print(f"\n  {WHITE}Rotacionando IP via WARP...{RESET}\n")
         self.monitor.stop()
         was_running = self.opencode.is_running(only_dir=self.orchestrator.working_dir)
@@ -366,7 +352,7 @@ class CodeOpenCLI:
                     self.monitor.start()
         
         print(f"\n  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        wait_key()
         self.update_menu_options()
     
     def deep_reset(self):
@@ -380,23 +366,25 @@ class CodeOpenCLI:
         self.clear_screen()
         print(f"\n  {BOLD_RED}RESET PROFUNDO{RESET}")
         print(f"  {DIM_WHITE}{'─' * 60}{RESET}\n")
+        archive_root = self.opencode.get_archive_root()
+        backup_root = self.opencode.get_backup_root()
         print(f"  {WHITE}O que vai acontecer (Padrão Original C++):{RESET}\n")
         print(f"  {WHITE}1. Parar OpenCode (se estiver rodando){RESET}")
-        print(f"  {WHITE}2. Arquivar bancos de dados e storage no Desktop{RESET}")
+        print(f"  {WHITE}2. Arquivar bancos de dados e storage em {archive_root}{RESET}")
         print(f"  {WHITE}3. Fazer backup e deletar tokens de autenticação{RESET}")
-        print(f"  {WHITE}4. Remover snapshots DPAPI (impede restauração de sessão){RESET}")
-        print(f"  {WHITE}5. Limpar pasta de cache (~/.cache/opencode){RESET}")
-        print(f"  {WHITE}6. Rotacionar IP e renovar registro via WARP{RESET}\n")
+        print(f"  {WHITE}4. Remover snapshots DPAPI (Windows; impede restauração de sessão){RESET}")
+        print(f"  {WHITE}5. Limpar pasta de cache ({self.opencode.get_cache_folder()}){RESET}")
+        print(f"  {WHITE}6. Rotacionar IP e renovar registro via WARP (se instalado){RESET}\n")
         print(f"  {RED}IMPORTANTE:{RESET}")
-        print(f"  {DIM_WHITE}- Seus chats ficam salvos em: Desktop\\opencode_chats_archiviate{RESET}")
-        print(f"  {DIM_WHITE}- Backup dos tokens em: %LOCALAPPDATA%\\opencode-infinite\\backup\\auth{RESET}")
+        print(f"  {DIM_WHITE}- Seus chats ficam salvos em: {archive_root}/<timestamp>{RESET}")
+        print(f"  {DIM_WHITE}- Backup dos tokens em: {backup_root}/<timestamp>{RESET}")
         print(f"  {DIM_WHITE}- Você precisará fazer login novamente no OpenCode{RESET}\n")
         print(f"  {RED}Confirmar? (S/N ou Y/N):{RESET} ", end='', flush=True)
-        
-        key = msvcrt.getch().upper()
+
+        confirmed = ask_confirm()
         print()
-        
-        if key in (b'S', b'Y'):
+
+        if confirmed:
             print(f"\n  {WHITE}Executando deep reset completo...{RESET}\n")
             self.monitor.stop()
             if self.opencode.is_running():
@@ -406,8 +394,11 @@ class CodeOpenCLI:
             success = self.rotator.rotate(deep_reset=True)
             if success:
                 print(f"\n  {RED}SUCESSO!{RESET}")
-                print(f"  {WHITE}Chats arquivados em: Desktop\\opencode_chats_archiviate{RESET}")
-                print(f"  {WHITE}Cache limpo e novo registro WARP ativo com IP novo.{RESET}\n")
+                print(f"  {WHITE}Chats arquivados em: {archive_root}{RESET}")
+                if self.connection.check_warp_installed():
+                    print(f"  {WHITE}Cache limpo e novo registro WARP ativo com IP novo.{RESET}\n")
+                else:
+                    print(f"  {WHITE}Cache limpo. Sem WARP: o IP não foi trocado.{RESET}\n")
 
                 if self.opencode.supports_service():
                     self.opencode.restart_service(self.connection.proxy_url)
@@ -428,7 +419,7 @@ class CodeOpenCLI:
             print(f"\n  {DIM_WHITE}Operacao cancelada{RESET}\n")
         
         print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        wait_key()
         self.update_menu_options()
     
     def show_help(self):
@@ -438,9 +429,9 @@ class CodeOpenCLI:
         
         if self.lang == 'pt':
             print(f"  {RED}1. INICIAR / PARAR OPENCODE:{RESET}")
-            print(f"     {WHITE}Inicia o OpenCode já conectado ao WARP e com o monitor ativo.{RESET}")
-            print(f"     {DIM_WHITE}Quando o OpenCode atinge o limite de uso, ele troca de IP{RESET}")
-            print(f"     {DIM_WHITE}automaticamente sem você precisar fazer nada.{RESET}\n")
+            print(f"     {WHITE}Inicia o OpenCode com o monitor de logs ativo.{RESET}")
+            print(f"     {DIM_WHITE}Ao atingir o limite, o CodeOpen tenta nova rota (WARP) e/ou{RESET}")
+            print(f"     {DIM_WHITE}troca para outro modelo livre automaticamente.{RESET}\n")
             
             print(f"  {RED}2. ROTACIONAR IP:{RESET}")
             print(f"     {WHITE}Troca o seu IP pelo Cloudflare WARP na hora (~15 segundos).{RESET}")
@@ -449,7 +440,7 @@ class CodeOpenCLI:
             
             print(f"  {RED}3. RESET PROFUNDO:{RESET}")
             print(f"     {WHITE}O botão de emergência quando a cota da conta estiver esgotada.{RESET}")
-            print(f"     {DIM_WHITE}• Arquiva seus chats em: Desktop\\opencode_chats_archiviate{RESET}")
+            print(f"     {DIM_WHITE}• Arquiva seus chats em: {self.opencode.get_archive_root()}{RESET}")
             print(f"     {DIM_WHITE}• Limpa tokens antigos e cache do OpenCode{RESET}")
             print(f"     {DIM_WHITE}• Gera novo IP. No próximo login, o contador começa do zero!{RESET}\n")
             
@@ -459,17 +450,16 @@ class CodeOpenCLI:
             print(f"     {WHITE}ENTER{RESET}   : Selecionar opção")
             print(f"     {WHITE}ESC{RESET}     : Sair do aplicativo\n")
             
-            print(f"  {RED}5. REQUISITOS (CLOUDFLARE WARP & PROXY):{RESET}")
-            print(f"     {WHITE}• Precisa do Cloudflare WARP instalado: {RED}https://1.1.1.1/{RESET}")
-            print(f"     {BOLD_RED}• OBRIGATÓRIO:{RESET} {WHITE}Abra o Cloudflare WARP e ligue-o antes de usar o script!{RESET}")
-            print(f"     {WHITE}• NÃO é necessário configurar proxy ou porta 40000 manualmente:{RESET}")
-            print(f"     {DIM_WHITE}  O CodeOpen configura o modo proxy e a porta 40000 de forma{RESET}")
-            print(f"     {DIM_WHITE}  100% automática através do comando warp-cli.{RESET}\n")
+            print(f"  {RED}5. REQUISITOS (WARP OPCIONAL):{RESET}")
+            print(f"     {WHITE}• Cloudflare WARP é opcional: {RED}https://1.1.1.1/{RESET}")
+            print(f"     {DIM_WHITE}• Com WARP (warp-cli): o CodeOpen configura proxy na porta 40000{RESET}")
+            print(f"     {DIM_WHITE}  e rotaciona o IP quando aparece limite de uso.{RESET}")
+            print(f"     {DIM_WHITE}• Sem WARP: conexão direta + fallback de modelos livres.{RESET}\n")
         else:
             print(f"  {RED}1. START / STOP OPENCODE:{RESET}")
-            print(f"     {WHITE}Starts OpenCode routed through WARP with automatic log monitoring.{RESET}")
-            print(f"     {DIM_WHITE}When OpenCode hits usage limits, it automatically rotates IP{RESET}")
-            print(f"     {DIM_WHITE}and resumes without manual intervention.{RESET}\n")
+            print(f"     {WHITE}Starts OpenCode with automatic log monitoring.{RESET}")
+            print(f"     {DIM_WHITE}When OpenCode hits usage limits, it tries a new route (WARP) and/or{RESET}")
+            print(f"     {DIM_WHITE}switches to another free model automatically.{RESET}\n")
             
             print(f"  {RED}2. ROTATE IP:{RESET}")
             print(f"     {WHITE}Instantly changes your IP via Cloudflare WARP (~15 seconds).{RESET}")
@@ -478,7 +468,7 @@ class CodeOpenCLI:
             
             print(f"  {RED}3. DEEP RESET:{RESET}")
             print(f"     {WHITE}Emergency reset when your account quota is completely exhausted.{RESET}")
-            print(f"     {DIM_WHITE}• Archives your chats to: Desktop\\opencode_chats_archiviate{RESET}")
+            print(f"     {DIM_WHITE}• Archives your chats to: {self.opencode.get_archive_root()}{RESET}")
             print(f"     {DIM_WHITE}• Wipes old tokens and local cache{RESET}")
             print(f"     {DIM_WHITE}• Generates fresh IP. On next sign-in, usage quota resets!{RESET}\n")
             
@@ -488,16 +478,15 @@ class CodeOpenCLI:
             print(f"     {WHITE}ENTER{RESET}   : Select option")
             print(f"     {WHITE}ESC{RESET}     : Exit application\n")
             
-            print(f"  {RED}5. REQUIREMENTS (WARP & PROXY PORT 40000):{RESET}")
-            print(f"     {WHITE}• Requires Cloudflare WARP installed: {RED}https://1.1.1.1/{RESET}")
-            print(f"     {BOLD_RED}• MANDATORY:{RESET} {WHITE}Open Cloudflare WARP and connect it before starting!{RESET}")
-            print(f"     {WHITE}• NO manual proxy or port configuration is needed:{RESET}")
-            print(f"     {DIM_WHITE}  CodeOpen configures proxy mode on local port 40000 100%{RESET}")
-            print(f"     {DIM_WHITE}  automatically through warp-cli commands.{RESET}\n")
+            print(f"  {RED}5. REQUIREMENTS (WARP OPTIONAL):{RESET}")
+            print(f"     {WHITE}• Cloudflare WARP is optional: {RED}https://1.1.1.1/{RESET}")
+            print(f"     {DIM_WHITE}• With WARP (warp-cli): CodeOpen configures proxy on port 40000{RESET}")
+            print(f"     {DIM_WHITE}  and rotates the IP when a usage limit appears.{RESET}")
+            print(f"     {DIM_WHITE}• Without WARP: direct connection + free-model fallback.{RESET}\n")
             
         print(f"  {DIM_WHITE}{'─' * 65}{RESET}")
         print(f"  {DIM_WHITE}{self.t('press_key')}...{RESET}")
-        msvcrt.getch()
+        wait_key()
         self.update_menu_options()
     
     def exit_app(self):

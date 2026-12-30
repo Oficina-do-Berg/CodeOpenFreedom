@@ -1,23 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-Seleção de Idioma - CodeOpen
+Seleção de Idioma - CodeOpen (Windows + Linux/macOS)
 """
 
 import os
+import shutil
+import subprocess
 import sys
-import msvcrt
 import time
+from pathlib import Path
 
-# Configurar UTF-8
+from utils.terminal import KeyReader, clear_screen, use_ansi
+
+# Configurar UTF-8 no Windows
 if sys.platform == 'win32':
     os.system('chcp 65001 >nul 2>&1')
 
-# Detectar se suporta ANSI
-def supports_ansi():
-    """Verifica se o terminal suporta ANSI"""
-    return os.environ.get('WT_SESSION') or os.environ.get('TERM_PROGRAM') == 'vscode'
-
-USE_ANSI = supports_ansi()
+USE_ANSI = use_ansi()
 
 # Cores ANSI
 if USE_ANSI:
@@ -25,13 +24,11 @@ if USE_ANSI:
     BOLD_RED = '\033[1;91m'
     DIM_WHITE = '\033[2;37m'
     RESET = '\033[0m'
-    CLEAR = '\033[2J\033[H'
 else:
     RED = ''
     BOLD_RED = ''
     DIM_WHITE = ''
     RESET = ''
-    CLEAR = ''
 
 LOGO = """
     ██████╗ ██████╗ ██████╗ ███████╗ ██████╗ ██████╗ ███████╗███╗   ██╗
@@ -44,33 +41,37 @@ LOGO = """
 """
 
 
-def clear_screen():
-    """Limpa a tela"""
-    if USE_ANSI:
-        print(CLEAR, end='', flush=True)
-    else:
-        os.system('cls')
+def _warp_installed() -> bool:
+    if shutil.which("warp-cli"):
+        return True
+    return Path(r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe").exists()
+
+
+def _warp_note() -> str:
+    if _warp_installed():
+        return "Nota: O Cloudflare WARP deve estar ABERTO e LIGADO antes de iniciar."
+    return "Nota: WARP nao encontrado - modo direto (fallback de modelos livres)."
 
 
 def draw_menu(current, options):
     """Desenha o menu"""
     clear_screen()
-    
+
     print(f"{RED}{LOGO}{RESET}")
     print()
     print(f"  {BOLD_RED}SELECT LANGUAGE / SELECIONE O IDIOMA{RESET}")
     print(f"  {DIM_WHITE}─────────────────────────────────────────{RESET}")
     print()
-    
+
     for i, (label, _) in enumerate(options):
         if i == current:
             print(f"  {RED}>{RESET} {BOLD_RED}[ {label} ]{RESET}")
         else:
             print(f"    {DIM_WHITE}[ {label} ]{RESET}")
-    
+
     print()
     print(f"  {DIM_WHITE}Use {RED}W/S{RESET} {DIM_WHITE}ou{RESET} {RED}↑/↓{RESET} {DIM_WHITE}|{RESET} {RED}ENTER{RESET} {DIM_WHITE}para selecionar{RESET}")
-    print(f"  {DIM_WHITE}Nota: O Cloudflare WARP deve estar ABERTO e LIGADO antes de iniciar.{RESET}")
+    print(f"  {DIM_WHITE}{_warp_note()}{RESET}")
 
 
 def select_language():
@@ -81,68 +82,48 @@ def select_language():
     ]
     current = 0
     last_current = -1
-    
-    while True:
-        # Redesenha apenas quando muda
-        if current != last_current:
-            draw_menu(current, options)
-            last_current = current
-        
-        # Aguardar tecla
-        if msvcrt.kbhit():
-            key = msvcrt.getch()
-            
-            # Detectar setas (NÃO limpar buffer antes de ler segunda parte!)
-            if key in (b'\x00', b'\xe0'):  # Prefixo de seta
-                arrow = msvcrt.getch()
-                # Agora sim, limpar buffer extra
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-                
-                if arrow == b'H':  # Up
-                    current = (current - 1) % len(options)
-                elif arrow == b'P':  # Down
-                    current = (current + 1) % len(options)
-            # W/S (case insensitive)
-            elif key.upper() == b'W':
-                # Limpar buffer
-                while msvcrt.kbhit():
-                    msvcrt.getch()
+    script_dir = Path(__file__).resolve().parent
+
+    with KeyReader() as keys:
+        while True:
+            # Redesenha apenas quando muda
+            if current != last_current:
+                draw_menu(current, options)
+                last_current = current
+
+            key = keys.get_key(timeout=0.05)
+            if key is None:
+                continue
+
+            if key in ('up', 'w', 'W'):
                 current = (current - 1) % len(options)
-            elif key.upper() == b'S':
-                # Limpar buffer
-                while msvcrt.kbhit():
-                    msvcrt.getch()
+            elif key in ('down', 's', 'S'):
                 current = (current + 1) % len(options)
-            # Enter
-            elif key == b'\r':
-                # Limpar buffer
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-                
+            elif key == 'enter':
                 _, lang_code = options[current]
-                
-                # Salvar idioma
-                with open('.language', 'w') as f:
-                    f.write(lang_code)
-                
+
+                # Salvar idioma ao lado do script
+                try:
+                    (script_dir / '.language').write_text(lang_code, encoding='utf-8')
+                except OSError:
+                    pass
+
                 clear_screen()
                 print(f"{RED}{LOGO}{RESET}")
                 print()
                 print(f"  ✓ Language set to: {RED}{lang_code.upper()}{RESET}")
                 print()
                 time.sleep(0.5)
-                
+
                 # Iniciar CLI com o mesmo interpretador Python ativo
+                # (mantém o diretório atual: o OpenCode abre na pasta de onde você chamou)
                 clear_screen()
-                os.system(f'"{sys.executable}" cli.py {lang_code}')
+                subprocess.call([sys.executable, str(script_dir / 'cli.py'), lang_code])
                 break
-            else:
-                # Limpar buffer para outras teclas
-                while msvcrt.kbhit():
-                    msvcrt.getch()
-        
-        time.sleep(0.02)
+            elif key == 'esc':
+                clear_screen()
+                print("\n  Encerrando...")
+                break
 
 
 if __name__ == "__main__":

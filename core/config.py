@@ -11,7 +11,8 @@ class Config:
     """Gerencia configurações da aplicação"""
 
     DEFAULT_CONFIG = {
-        "connection_method": "WARP",  # WARP, Direct
+        "connection_method": "AUTO",  # AUTO (WARP se instalado, senão Direct), WARP, Direct
+        "allow_direct_fallback": True,  # sem WARP instalado, segue em conexão direta
         "auto_rotate": True,
         "auto_continue": True,
         "start_continue": True,       # abre o TUI na última conversa quando existir

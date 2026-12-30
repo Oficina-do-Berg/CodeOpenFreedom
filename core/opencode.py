@@ -27,6 +27,8 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+IS_WINDOWS = os.name == "nt"
+
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 
@@ -77,21 +79,31 @@ class OpenCodeManager:
 
     def _find_real_binary(self) -> Optional[str]:
         """Executáveis reais do OpenCode, na ordem em que o main os prefere."""
-        appdata = Path(os.environ.get("APPDATA", ""))
-        local = Path(os.environ.get("LOCALAPPDATA", ""))
-        program_files = Path(os.environ.get("ProgramFiles", ""))
+        candidates = []
 
-        candidates = [
-            appdata / "npm" / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe",
-            appdata / "npm" / "opencode.exe",
-            Path.home() / ".opencode" / "bin" / "opencode.exe",
-            local / "Programs" / "OpenCode" / "OpenCode.exe",
-            program_files / "OpenCode" / "OpenCode.exe",
-        ]
+        if IS_WINDOWS:
+            appdata = Path(os.environ.get("APPDATA", ""))
+            local = Path(os.environ.get("LOCALAPPDATA", ""))
+            program_files = Path(os.environ.get("ProgramFiles", ""))
+            candidates += [
+                appdata / "npm" / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe",
+                appdata / "npm" / "opencode.exe",
+                Path.home() / ".opencode" / "bin" / "opencode.exe",
+                local / "Programs" / "OpenCode" / "OpenCode.exe",
+                program_files / "OpenCode" / "OpenCode.exe",
+            ]
+        else:
+            # Linux/macOS: instalador oficial e caminhos usuais
+            candidates += [
+                Path.home() / ".opencode" / "bin" / "opencode",
+                Path.home() / ".local" / "bin" / "opencode",
+                Path("/usr/local/bin/opencode"),
+                Path("/usr/bin/opencode"),
+            ]
 
         for candidate in candidates:
             try:
-                if candidate.is_file():
+                if candidate.is_file() and (IS_WINDOWS or os.access(candidate, os.X_OK)):
                     return str(candidate)
             except OSError:
                 continue
@@ -417,7 +429,8 @@ class OpenCodeManager:
     # ---------------------------------------------------------------- estado do TUI
     def get_tui_model_state_path(self) -> Path:
         """model.json do TUI (de onde vem o modelo ao reabrir)."""
-        return Path.home() / ".local" / "state" / "opencode" / "model.json"
+        base = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+        return base / "opencode" / "model.json"
 
     def _read_tui_model_state(self) -> dict:
         path = self.get_tui_model_state_path()
@@ -497,7 +510,7 @@ class OpenCodeManager:
         models = []
         for line in (result.stdout or "").splitlines():
             line = line.strip()
-            if re.fullmatch(r"opencode/[A-Za-z0-9._-]+", line) and line.endswith("-free"):
+            if re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", line) and line.endswith("-free"):
                 models.append(line)
 
         if models:
@@ -754,6 +767,62 @@ class OpenCodeManager:
             return subprocess.CompletedProcess(cmd, 124, out, err + "\n[timeout]")
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
+    # ------------------------------------------------------------- terminal
+    @staticmethod
+    def _linux_terminal_candidates():
+        """(nome, construtor do argv) dos emuladores de terminal conhecidos."""
+        import shlex
+        return [
+            ("gnome-terminal", lambda exe, cmd: [exe, "--", *cmd]),
+            ("ptyxis", lambda exe, cmd: [exe, "--", *cmd]),
+            ("kgx", lambda exe, cmd: [exe, "--", *cmd]),
+            ("konsole", lambda exe, cmd: [exe, "-e", *cmd]),
+            ("xfce4-terminal", lambda exe, cmd: [exe, "-x", *cmd]),
+            ("tilix", lambda exe, cmd: [exe, "-e", " ".join(shlex.quote(c) for c in cmd)]),
+            ("kitty", lambda exe, cmd: [exe, *cmd]),
+            ("alacritty", lambda exe, cmd: [exe, "-e", *cmd]),
+            ("wezterm", lambda exe, cmd: [exe, "start", "--", *cmd]),
+            ("foot", lambda exe, cmd: [exe, *cmd]),
+            ("xterm", lambda exe, cmd: [exe, "-T", "OpenCode", "-e", *cmd]),
+            ("x-terminal-emulator", lambda exe, cmd: [exe, "-e", *cmd]),
+        ]
+
+    def _linux_terminal_argv(self, cmd: List[str]) -> Optional[List[str]]:
+        """Monta o comando que abre o TUI em uma nova janela de terminal."""
+        import shlex
+        graphical = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        known = {name: builder for name, builder in self._linux_terminal_candidates()}
+
+        env_term = os.environ.get("TERMINAL", "").strip()
+        if graphical and env_term:
+            parts = shlex.split(env_term)
+            name = Path(parts[0]).name
+            if name in known:
+                return known[name](parts[0], cmd)
+            return [*parts, "-e", *cmd]
+
+        if graphical:
+            for name, builder in self._linux_terminal_candidates():
+                exe = shutil.which(name)
+                if exe:
+                    return builder(exe, cmd)
+
+        # sem ambiente gráfico, mas dentro de tmux: abre em nova janela
+        if os.environ.get("TMUX") and shutil.which("tmux"):
+            return ["tmux", "new-window", "-n", "opencode", *cmd]
+
+        return None
+
+    def _find_tui_pid(self, workdir: str, timeout: float = 4.0) -> Optional[int]:
+        """PID do TUI recém-aberto (no Linux o emulador de terminal não é o TUI)."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            pid = self.find_running_pid(only_dir=workdir)
+            if pid:
+                return pid
+            time.sleep(0.2)
+        return None
+
     def start(self, folder: Optional[str] = None, proxy_url: Optional[str] = None,
               continue_session: bool = False, session_id: Optional[str] = None,
               _allow_standalone: bool = True) -> bool:
@@ -788,35 +857,74 @@ class OpenCodeManager:
 
         cmd = [self.opencode_path] + args
         env = self._build_env(proxy_url)
-        creationflags = _CREATE_NEW_CONSOLE if os.name == "nt" else 0
 
         try:
-            logger.info(
-                "▶️ Iniciando OpenCode TUI"
-                + (" (--standalone)" if standalone else "")
-                + (" (--continue)" if continue_session else "")
-            )
-            self.process = subprocess.Popen(
-                cmd,
-                cwd=self.working_dir,
-                env=env,
-                creationflags=creationflags,
-            )
-            self.pid = self.process.pid
-            try:
-                self._pid_create_time = psutil.Process(self.pid).create_time()
-            except Exception:
-                self._pid_create_time = None
+            if IS_WINDOWS:
+                logger.info(
+                    "▶️ Iniciando OpenCode TUI"
+                    + (" (--standalone)" if standalone else "")
+                    + (" (--continue)" if continue_session else "")
+                )
+                self.process = subprocess.Popen(
+                    cmd,
+                    cwd=self.working_dir,
+                    env=env,
+                    creationflags=_CREATE_NEW_CONSOLE,
+                )
+                self.pid = self.process.pid
+                try:
+                    self._pid_create_time = psutil.Process(self.pid).create_time()
+                except Exception:
+                    self._pid_create_time = None
 
-            # um TUI que morre em 2 s é argumento inválido (ex.: --continue sem sessão)
-            time.sleep(2.0)
-            returncode = self.process.poll()
-            if returncode is not None:
-                logger.warning(f"⚠️ OpenCode fechou imediatamente (rc={returncode})")
-                self.pid = None
-                self.process = None
-                self._pid_create_time = None
+                # um TUI que morre em 2 s é argumento inválido (ex.: --continue sem sessão)
+                time.sleep(2.0)
+                failed = self.process.poll() is not None
+                if failed:
+                    logger.warning(
+                        f"⚠️ OpenCode fechou imediatamente (rc={self.process.returncode})"
+                    )
+                    self.pid = None
+                    self.process = None
+                    self._pid_create_time = None
+            else:
+                term_argv = self._linux_terminal_argv(cmd)
+                if not term_argv:
+                    logger.error(
+                        "❌ Nenhum emulador de terminal encontrado. "
+                        "Instale gnome-terminal, konsole, xfce4-terminal, xterm ou rode dentro do tmux."
+                    )
+                    return False
 
+                logger.info(
+                    "▶️ Iniciando OpenCode TUI"
+                    + (" (--standalone)" if standalone else "")
+                    + (" (--continue)" if continue_session else "")
+                    + f" em nova janela ({term_argv[0]})"
+                )
+                self.process = subprocess.Popen(
+                    term_argv,
+                    cwd=self.working_dir,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                # no Linux quem abre a janela é o emulador; o TUI é outro processo.
+                pid = self._find_tui_pid(self.working_dir, timeout=4.0)
+                failed = pid is None
+                if failed:
+                    logger.warning("⚠️ OpenCode não abriu (TUI não apareceu em 4s)")
+                    self.process = None
+                else:
+                    self.pid = pid
+                    try:
+                        self._pid_create_time = psutil.Process(pid).create_time()
+                    except Exception:
+                        self._pid_create_time = None
+
+            if failed:
                 if continue_session or session_id:
                     logger.info("↩️ Tentando abrir sem fixar a conversa...")
                     return self.start(folder, proxy_url, False, None, _allow_standalone)
@@ -882,9 +990,12 @@ class OpenCodeManager:
         low = f"{error_type} {message}".lower()
         return (
             "free-limit" in low
+            or "free_limit" in low
             or "free usage limit" in low
             or "quota" in low
             or "usage limit" in low
+            or "go-active" in low  # workspace com OpenCode Go: free model bloqueado
+            or "free limit" in low
         )
 
     @staticmethod
@@ -941,7 +1052,9 @@ class OpenCodeManager:
         events = self._json_events(result.stdout or "")
         error_type, error_message = self._event_error(events)
         if self._event_is_limit(error_type, error_message):
-            return "burned", (error_message or result.stdout or "")[-500:]
+            # inclui o final do stdout para o retryAfterMs do evento entrar no detalhe
+            detail = ((error_message or "") + "\n" + output)[-1500:]
+            return "burned", detail
 
         # Padrão do desktop do main: sucesso é a resposta pedida. Um run
         # limpo sem "pong" é um probe quebrado, não uma rota aprovada.
@@ -953,6 +1066,10 @@ class OpenCodeManager:
             return "timeout", "o probe não respondeu a tempo"
         if self._PROBE_LIMIT.search(result.stderr or ""):
             return "burned", (result.stderr or "")[-500:]
+        # Alguns builds v2 põem o erro de cota só no stdout (evento JSON ou
+        # texto); o evento pode vir com tipo diferente (ex.: provider.go-active).
+        if self._PROBE_LIMIT.search(output):
+            return "burned", output[-500:]
         return "broken", output[-500:]
 
     def resume(self, proxy_url: Optional[str], cwd: Optional[str] = None,
@@ -1030,13 +1147,45 @@ class OpenCodeManager:
 
     # ------------------------------------------------------------------- pastas
     def get_config_folder(self) -> Path:
-        return Path.home() / ".config" / "opencode"
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        return base / "opencode"
 
     def get_data_folder(self) -> Path:
-        return Path.home() / ".local" / "share" / "opencode"
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        return base / "opencode"
 
     def get_cache_folder(self) -> Path:
-        return Path.home() / ".cache" / "opencode"
+        base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+        return base / "opencode"
+
+    def _app_state_root(self) -> Path:
+        """Backups do launcher: LocalAppData no Windows, XDG data no Linux."""
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            return Path(local) / "opencode-infinite"
+        base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        return base / "opencode-infinite"
+
+    def get_backup_root(self) -> Path:
+        """Pasta raiz dos backups de auth.json (cada backup em <timestamp>/)."""
+        return self._app_state_root() / "backup" / "auth"
+
+    def get_archive_root(self) -> Path:
+        """Pasta onde o Deep Reset arquiva os chats (Desktop quando existe)."""
+        candidates = []
+        desktop_env = os.environ.get("XDG_DESKTOP_DIR")
+        if desktop_env:
+            if desktop_env.startswith("~"):
+                desktop_env = str(Path.home()) + desktop_env[1:]
+            candidates.append(Path(desktop_env))
+        candidates.append(Path.home() / "Desktop")
+        for candidate in candidates:
+            try:
+                if candidate.is_dir():
+                    return candidate / "opencode_chats_archiviate"
+            except OSError:
+                continue
+        return Path.home() / "opencode_chats_archiviate"
 
     def get_auth_file(self) -> Path:
         """auth.json é o único arquivo de autenticação de conta.
@@ -1047,7 +1196,11 @@ class OpenCodeManager:
         return self.get_data_folder() / "auth.json"
 
     def get_token_snapshot_dir(self) -> Path:
-        return Path(os.environ.get("LOCALAPPDATA", "")) / "opencode-infinite" / "auth_snapshot"
+        """Snapshot DPAPI (Windows). No Linux usa um caminho XDG inofensivo."""
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            return Path(local) / "opencode-infinite" / "auth_snapshot"
+        return self._app_state_root() / "auth_snapshot"
 
     def get_token_snapshot_file(self) -> Path:
         return self.get_token_snapshot_dir() / "auth.dpapi"
@@ -1091,10 +1244,7 @@ class OpenCodeManager:
 
         try:
             timestamp = time.strftime("%Y%m%d_%H%M%S")
-            backup_dir = (
-                Path(os.environ.get("LOCALAPPDATA", ""))
-                / "opencode-infinite" / "backup" / "auth" / timestamp
-            )
+            backup_dir = self.get_backup_root() / timestamp
             backup_dir.mkdir(parents=True, exist_ok=True)
             backup_file = backup_dir / auth_file.name
             shutil.copy2(auth_file, backup_file)
@@ -1172,7 +1322,7 @@ class OpenCodeManager:
     def deep_reset(self, archive_root: Optional[Path] = None) -> bool:
         """Arquiva chats, limpa tokens/cache. O caller reabre o OpenCode."""
         if archive_root is None:
-            archive_root = Path.home() / "Desktop" / "opencode_chats_archiviate"
+            archive_root = self.get_archive_root()
 
         reason = "user action: Deep reset"
 
@@ -1255,10 +1405,7 @@ class OpenCodeManager:
             return False
 
     def list_backups(self) -> List[str]:
-        backup_dir = (
-            Path(os.environ.get("LOCALAPPDATA", ""))
-            / "opencode-infinite" / "backup" / "auth"
-        )
+        backup_dir = self.get_backup_root()
         if not backup_dir.exists():
             return []
         backups = list(backup_dir.glob("**/auth.json"))
